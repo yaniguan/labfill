@@ -61,11 +61,11 @@ per protocol: ok, first error step, error code, final state.
 - Synthetic protocols only so far. No real protocol dataset is used yet.
 - The twins are built against the same rules the checker follows, so 100% recall on twins
   checks self-consistency, not real-world error coverage.
-- CPU numbers were measured on a shared machine; GPU numbers are not yet measured.
+- CPU (`benchmarks/results/cpu_2026-11-26_main_v2.json`) and single-A100 GPU (`benchmarks/results/gpu_2026-11-28.json`, NVIDIA A100-SXM4-40GB) numbers were measured on shared hosts; load averages and SM clock/power telemetry are recorded per recipe.
 
 ## Roadmap
 
-1. Run all benchmarks on one GPU; fill the GPU columns.
+1. Extend single-A100 GPU benchmarks (`benchmarks/results/gpu_2026-11-28.json`) to H100 and multi-GPU runs.
 2. JAX backend (`vmap` + `jit`) for the checker and plate rehearsal.
 3. LabLean round trip: export protocols to Lean, check that both checkers agree.
 4. Generate/check/keep with a real LLM sampler (batched inference) in the loop.

@@ -1,0 +1,490 @@
+{
+  "machine": {
+    "date": "2026-11-28",
+    "device_type": "cuda",
+    "cpu_model": "AMD EPYC 7542 32-Core Processor",
+    "cpu_cores": 32,
+    "torch_num_threads": 4,
+    "cpu_isa_highlights": [
+      "avx2"
+    ],
+    "python_version": "3.11.18",
+    "torch_version": "2.11.0+cu128",
+    "cuda_version": "12.8",
+    "flash_attn_available": false,
+    "torch_varlen_attn_available": true,
+    "numpy_version": "2.2.6",
+    "load_avg_1_5_15_at_start": [
+      6.92,
+      6.82,
+      5.29
+    ],
+    "cuda_available": true,
+    "gpu_name": "NVIDIA A100-SXM4-40GB",
+    "gpu_compute_capability": "8.0",
+    "gpu_vram_mb": 40441,
+    "nvidia_smi_telemetry": {
+      "driver_version": "595.58.03",
+      "sm_clock_mhz": "1410",
+      "sm_max_clock_mhz": "1410",
+      "power_draw_w": "91.10",
+      "power_limit_w": "400.00"
+    }
+  },
+  "wall_sec": 81.37,
+  "result": {
+    "num_seeds": 5,
+    "ablation": [
+      {
+        "config": "a_padded_baseline",
+        "status": "ok",
+        "num_seeds": 5,
+        "real_tokens_per_sec": "not yet measured",
+        "real_tokens_per_sec_range": "not yet measured",
+        "useful_token_fraction": 0.2035,
+        "step_time_ms": 18.5,
+        "data_wait_ms": 0.13,
+        "compute_ms": 20.3,
+        "data_wait_fraction": 0.0061,
+        "useful_tflops_per_sec": 1.9227,
+        "executed_tflops_per_sec": 11.0758,
+        "mfu": "0.62%",
+        "speedup_vs_baseline": 1.0,
+        "speedup_min": 1.0,
+        "speedup_max": 1.0,
+        "speedup_range": [
+          1.0,
+          1.0
+        ],
+        "final_loss": 0.4481,
+        "gpu_tokens_per_sec": 94047.1,
+        "gpu_tokens_per_sec_range": [
+          51317.2,
+          98422.9
+        ],
+        "notes": ""
+      },
+      {
+        "config": "b_length_bucketed",
+        "status": "ok",
+        "num_seeds": 5,
+        "real_tokens_per_sec": "not yet measured",
+        "real_tokens_per_sec_range": "not yet measured",
+        "useful_token_fraction": 0.736,
+        "step_time_ms": 8.5,
+        "data_wait_ms": 0.1,
+        "compute_ms": 10.0,
+        "data_wait_fraction": 0.01,
+        "useful_tflops_per_sec": 3.8039,
+        "executed_tflops_per_sec": 5.441,
+        "mfu": "1.22%",
+        "speedup_vs_baseline": 2.02,
+        "speedup_min": 1.7,
+        "speedup_max": 3.4,
+        "speedup_range": [
+          1.7,
+          3.4
+        ],
+        "final_loss": 0.0898,
+        "gpu_tokens_per_sec": 184261.6,
+        "gpu_tokens_per_sec_range": [
+          159413.8,
+          198593.5
+        ],
+        "notes": ""
+      },
+      {
+        "config": "c_sequence_packed",
+        "status": "ok",
+        "num_seeds": 5,
+        "real_tokens_per_sec": "not yet measured",
+        "real_tokens_per_sec_range": "not yet measured",
+        "useful_token_fraction": 0.9872,
+        "step_time_ms": 10.3,
+        "data_wait_ms": 0.1,
+        "compute_ms": 10.1,
+        "data_wait_fraction": 0.0101,
+        "useful_tflops_per_sec": 7.7386,
+        "executed_tflops_per_sec": 9.6457,
+        "mfu": "2.48%",
+        "speedup_vs_baseline": 3.98,
+        "speedup_min": 3.84,
+        "speedup_max": 7.63,
+        "speedup_range": [
+          3.84,
+          7.63
+        ],
+        "final_loss": 0.5485,
+        "gpu_tokens_per_sec": 377847.3,
+        "gpu_tokens_per_sec_range": [
+          367850.2,
+          391888.3
+        ],
+        "notes": ""
+      },
+      {
+        "config": "d_varlen_nested_sdpa",
+        "status": "ok",
+        "num_seeds": 5,
+        "real_tokens_per_sec": "not yet measured",
+        "real_tokens_per_sec_range": "not yet measured",
+        "useful_token_fraction": 1.0,
+        "step_time_ms": 43.5,
+        "data_wait_ms": 0.14,
+        "compute_ms": 43.4,
+        "data_wait_fraction": 0.0031,
+        "useful_tflops_per_sec": 0.8893,
+        "executed_tflops_per_sec": 0.8893,
+        "mfu": "0.29%",
+        "speedup_vs_baseline": 0.47,
+        "speedup_min": 0.38,
+        "speedup_max": 0.79,
+        "speedup_range": [
+          0.38,
+          0.79
+        ],
+        "final_loss": 0.4481,
+        "gpu_tokens_per_sec": 43077.7,
+        "gpu_tokens_per_sec_range": [
+          35365.6,
+          46023.7
+        ],
+        "notes": "PyTorch jagged nested_tensor + SDPA (is_causal=False)"
+      },
+      {
+        "config": "e_packed_bf16_autocast",
+        "status": "ok",
+        "num_seeds": 5,
+        "real_tokens_per_sec": "not yet measured",
+        "real_tokens_per_sec_range": "not yet measured",
+        "useful_token_fraction": 0.9872,
+        "step_time_ms": 10.4,
+        "data_wait_ms": 0.11,
+        "compute_ms": 10.3,
+        "data_wait_fraction": 0.0098,
+        "useful_tflops_per_sec": 7.3824,
+        "executed_tflops_per_sec": 9.1203,
+        "mfu": "2.37%",
+        "speedup_vs_baseline": 3.91,
+        "speedup_min": 3.53,
+        "speedup_max": 7.47,
+        "speedup_range": [
+          3.53,
+          7.47
+        ],
+        "final_loss": 0.5485,
+        "gpu_tokens_per_sec": 357601.5,
+        "gpu_tokens_per_sec_range": [
+          347143.5,
+          384959.5
+        ],
+        "notes": ""
+      },
+      {
+        "config": "e1_obfd_packed_bf16",
+        "status": "ok",
+        "num_seeds": 5,
+        "real_tokens_per_sec": "not yet measured",
+        "real_tokens_per_sec_range": "not yet measured",
+        "useful_token_fraction": 0.9888,
+        "step_time_ms": 11.0,
+        "data_wait_ms": 0.1,
+        "compute_ms": 10.8,
+        "data_wait_fraction": 0.0097,
+        "useful_tflops_per_sec": 7.3799,
+        "executed_tflops_per_sec": 9.1172,
+        "mfu": "2.37%",
+        "speedup_vs_baseline": 3.73,
+        "speedup_min": 3.55,
+        "speedup_max": 7.49,
+        "speedup_range": [
+          3.55,
+          7.49
+        ],
+        "final_loss": 1.4064,
+        "gpu_tokens_per_sec": 357480.2,
+        "gpu_tokens_per_sec_range": [
+          337499.5,
+          384322.9
+        ],
+        "notes": "Ding et al. (2024) O(N log N) Segment-Tree OBFD + BF16"
+      },
+      {
+        "config": "f_packed_torch_compile",
+        "status": "ok",
+        "num_seeds": 5,
+        "real_tokens_per_sec": "not yet measured",
+        "real_tokens_per_sec_range": "not yet measured",
+        "useful_token_fraction": 0.9872,
+        "step_time_ms": 7.9,
+        "data_wait_ms": 0.1,
+        "compute_ms": 7.8,
+        "data_wait_fraction": 0.0132,
+        "useful_tflops_per_sec": 10.1397,
+        "executed_tflops_per_sec": 12.6386,
+        "mfu": "3.25%",
+        "speedup_vs_baseline": 5.18,
+        "speedup_min": 4.88,
+        "speedup_max": 9.77,
+        "speedup_range": [
+          4.88,
+          9.77
+        ],
+        "final_loss": 0.4309,
+        "gpu_tokens_per_sec": 495088.1,
+        "gpu_tokens_per_sec_range": [
+          458700.1,
+          509691.6
+        ],
+        "notes": ""
+      },
+      {
+        "config": "e2_packed_varlen_bf16",
+        "status": "ok",
+        "num_seeds": 5,
+        "real_tokens_per_sec": "not yet measured",
+        "real_tokens_per_sec_range": "not yet measured",
+        "useful_token_fraction": 1.0,
+        "step_time_ms": 11.1,
+        "data_wait_ms": 0.13,
+        "compute_ms": 10.9,
+        "data_wait_fraction": 0.0114,
+        "useful_tflops_per_sec": 7.2294,
+        "executed_tflops_per_sec": 7.2294,
+        "mfu": "2.32%",
+        "speedup_vs_baseline": 3.62,
+        "speedup_min": 3.43,
+        "speedup_max": 7.03,
+        "speedup_range": [
+          3.43,
+          7.03
+        ],
+        "final_loss": 0.5485,
+        "gpu_tokens_per_sec": 352987.8,
+        "gpu_tokens_per_sec_range": [
+          322984.2,
+          363358.1
+        ],
+        "notes": "PyTorch cu128 varlen_attn (FlashAttention-2 BF16)"
+      },
+      {
+        "config": "f2_varlen_bf16_compile",
+        "status": "ok",
+        "num_seeds": 5,
+        "real_tokens_per_sec": "not yet measured",
+        "real_tokens_per_sec_range": "not yet measured",
+        "useful_token_fraction": 1.0,
+        "step_time_ms": 8.2,
+        "data_wait_ms": 0.13,
+        "compute_ms": 8.1,
+        "data_wait_fraction": 0.0155,
+        "useful_tflops_per_sec": 9.6077,
+        "executed_tflops_per_sec": 9.6077,
+        "mfu": "3.08%",
+        "speedup_vs_baseline": 4.93,
+        "speedup_min": 4.77,
+        "speedup_max": 9.47,
+        "speedup_range": [
+          4.77,
+          9.47
+        ],
+        "final_loss": 0.4309,
+        "gpu_tokens_per_sec": 469111.7,
+        "gpu_tokens_per_sec_range": [
+          449213.5,
+          485921.5
+        ],
+        "notes": "PyTorch cu128 varlen_attn (FlashAttention-2 BF16) + torch.compile"
+      },
+      {
+        "config": "g1_sync_slow_tokenizer",
+        "status": "ok",
+        "num_seeds": 5,
+        "real_tokens_per_sec": "not yet measured",
+        "real_tokens_per_sec_range": "not yet measured",
+        "useful_token_fraction": 0.9354,
+        "step_time_ms": 290.3,
+        "data_wait_ms": 279.87,
+        "compute_ms": 10.5,
+        "data_wait_fraction": 0.9639,
+        "useful_tflops_per_sec": 0.2656,
+        "executed_tflops_per_sec": 0.3531,
+        "mfu": "0.09%",
+        "speedup_vs_baseline": 0.14,
+        "speedup_min": 0.13,
+        "speedup_max": 0.23,
+        "speedup_range": [
+          0.13,
+          0.23
+        ],
+        "final_loss": 0.5579,
+        "gpu_tokens_per_sec": 12990.5,
+        "gpu_tokens_per_sec_range": [
+          12036.4,
+          13760.0
+        ],
+        "notes": "num_workers=0 with CPU tokenizer work"
+      },
+      {
+        "config": "g2_async_dataloader",
+        "status": "ok",
+        "num_seeds": 5,
+        "real_tokens_per_sec": "not yet measured",
+        "real_tokens_per_sec_range": "not yet measured",
+        "useful_token_fraction": 0.9354,
+        "step_time_ms": 13.7,
+        "data_wait_ms": 134.8,
+        "compute_ms": 11.4,
+        "data_wait_fraction": 0.9224,
+        "useful_tflops_per_sec": 0.5213,
+        "executed_tflops_per_sec": 0.6933,
+        "mfu": "0.17%",
+        "speedup_vs_baseline": 0.28,
+        "speedup_min": 0.27,
+        "speedup_max": 0.47,
+        "speedup_range": [
+          0.27,
+          0.47
+        ],
+        "final_loss": 0.5795,
+        "gpu_tokens_per_sec": 25498.9,
+        "gpu_tokens_per_sec_range": [
+          24075.5,
+          28076.7
+        ],
+        "notes": "num_workers=2 (spawn), prefetch_factor=2, pin_memory=(cuda)"
+      },
+      {
+        "config": "h_block_sparse_bf16",
+        "status": "ok",
+        "num_seeds": 5,
+        "real_tokens_per_sec": "not yet measured",
+        "real_tokens_per_sec_range": "not yet measured",
+        "useful_token_fraction": 0.9872,
+        "step_time_ms": 22.4,
+        "data_wait_ms": 0.03,
+        "compute_ms": 22.4,
+        "data_wait_fraction": 0.0014,
+        "useful_tflops_per_sec": 3.5311,
+        "executed_tflops_per_sec": 3.585,
+        "mfu": "1.13%",
+        "speedup_vs_baseline": 1.82,
+        "speedup_min": 1.75,
+        "speedup_max": 3.44,
+        "speedup_range": [
+          1.75,
+          3.44
+        ],
+        "final_loss": 0.4318,
+        "gpu_tokens_per_sec": 172410.3,
+        "gpu_tokens_per_sec_range": [
+          165732.3,
+          179087.4
+        ],
+        "notes": "Compiled FlexAttention W=64+G=4 (cached BlockMask)"
+      },
+      {
+        "config": "i_cuda_graphs",
+        "status": "ok",
+        "num_seeds": 5,
+        "real_tokens_per_sec": "not yet measured",
+        "real_tokens_per_sec_range": "not yet measured",
+        "useful_token_fraction": 0.9943,
+        "step_time_ms": 4.9,
+        "data_wait_ms": 0.0,
+        "compute_ms": 4.9,
+        "data_wait_fraction": 0.0,
+        "useful_tflops_per_sec": 16.8719,
+        "executed_tflops_per_sec": 20.8796,
+        "mfu": "5.41%",
+        "speedup_vs_baseline": 8.76,
+        "speedup_min": 8.1,
+        "speedup_max": 16.66,
+        "speedup_range": [
+          8.1,
+          16.66
+        ],
+        "final_loss": 0.5994,
+        "gpu_tokens_per_sec": 824039.1,
+        "gpu_tokens_per_sec_range": [
+          797334.2,
+          854958.4
+        ],
+        "notes": "CUDA Graph static replay (CUDA Event timed)"
+      }
+    ],
+    "peak_flops_per_sec": 312000000000000.0,
+    "peak_flops_source": "NVIDIA A100-SXM4-40GB BF16 peak (312.00 TFLOPS)",
+    "profiler_top_ops": [
+      {
+        "op": "Optimizer.step#AdamW.step",
+        "calls": 1,
+        "self_cpu_ms": 0.0,
+        "self_cuda_ms": 1.086
+      },
+      {
+        "op": "aten::mm",
+        "calls": 34,
+        "self_cpu_ms": 0.679,
+        "self_cuda_ms": 0.613
+      },
+      {
+        "op": "aten::copy_",
+        "calls": 109,
+        "self_cpu_ms": 0.669,
+        "self_cuda_ms": 0.417
+      },
+      {
+        "op": "aten::_efficient_attention_backward",
+        "calls": 4,
+        "self_cpu_ms": 0.076,
+        "self_cuda_ms": 0.369
+      },
+      {
+        "op": "fmha_cutlassB_bf16_aligned_64x64_k64_sm80(PyTorchMemEffAttention::AttentionBackwardKernel<cutlass::arch::Sm80, cutlass::bfloat16_t, true, false, true, 64, 64, 64, false>::Params)",
+        "calls": 4,
+        "self_cpu_ms": 0.0,
+        "self_cuda_ms": 0.369
+      }
+    ],
+    "profiler_top_cpu_ops": [
+      {
+        "op": "Optimizer.step#AdamW.step",
+        "calls": 1,
+        "self_cpu_ms": 0.0,
+        "self_cuda_ms": 1.086
+      },
+      {
+        "op": "aten::mm",
+        "calls": 34,
+        "self_cpu_ms": 0.679,
+        "self_cuda_ms": 0.613
+      },
+      {
+        "op": "aten::copy_",
+        "calls": 109,
+        "self_cpu_ms": 0.669,
+        "self_cuda_ms": 0.417
+      },
+      {
+        "op": "aten::_efficient_attention_backward",
+        "calls": 4,
+        "self_cpu_ms": 0.076,
+        "self_cuda_ms": 0.369
+      },
+      {
+        "op": "fmha_cutlassB_bf16_aligned_64x64_k64_sm80(PyTorchMemEffAttention::AttentionBackwardKernel<cutlass::arch::Sm80, cutlass::bfloat16_t, true, false, true, 64, 64, 64, false>::Params)",
+        "calls": 4,
+        "self_cpu_ms": 0.0,
+        "self_cuda_ms": 0.369
+      }
+    ],
+    "flex_attention_probe": {
+      "device": "cuda",
+      "forward_ok": true,
+      "backward_ok": true,
+      "compiled_ok": true,
+      "note": "Compiled FlexAttention forward+backward supported"
+    }
+  }
+}

@@ -36,6 +36,11 @@ try:
 except ImportError:
     _FLASH_ATTN_VARLEN_FUNC = None
 
+try:
+    from torch.nn.attention.varlen import varlen_attn as _TORCH_VARLEN_ATTN  # type: ignore[import-not-found]
+except ImportError:
+    _TORCH_VARLEN_ATTN = None
+
 _COMPILED_FLEX_ATTENTION: Any = None
 
 VOCAB_SIZE = 256
@@ -1122,6 +1127,27 @@ class TransformerBlock(nn.Module):
             )
             return attn_fa.reshape(t_tok, d)
 
+        if (
+            _TORCH_VARLEN_ATTN is not None
+            and q_raw.device.type == "cuda"
+            and q_raw.dtype in (torch.float16, torch.bfloat16)
+        ):
+            cu_i32 = cu_seqlens if cu_seqlens.dtype == torch.int32 else cu_seqlens.to(torch.int32)
+            eff_max = (
+                int(max_seqlen)
+                if max_seqlen is not None and max_seqlen > 0
+                else int((cu_i32[1:] - cu_i32[:-1]).max().item())
+            )
+            q_h = q_raw.contiguous().view(t_tok, self.n_heads, self.d_head)
+            k_h = k_raw.contiguous().view(t_tok, self.n_heads, self.d_head)
+            v_h = v_raw.contiguous().view(t_tok, self.n_heads, self.d_head)
+            win = (-1, 0) if self.causal else (-1, -1)
+            attn_va = _TORCH_VARLEN_ATTN(
+                q_h, k_h, v_h, cu_i32, cu_i32, eff_max, eff_max, window_size=win
+            )
+            assert isinstance(attn_va, Tensor)
+            return attn_va.reshape(t_tok, d)
+
         if self.causal and q_raw.device.type != "cuda":
             # PyTorch's CPU math nested_tensor SDPA backend rejects `is_causal=True`;
             # run exact zero-padding per-segment SDPA over `cu_seqlens` slices on CPU.
@@ -1397,7 +1423,7 @@ def _per_sequence_inv_len_weights(
         bucket = torch.where(valid_flat, run_id, torch.zeros_like(run_id))
         counts = torch.zeros(b_dim * s_dim + 1, dtype=torch.float32, device=labels.device)
         counts.scatter_add_(0, bucket, valid_flat.to(torch.float32))
-        counts[0] = 0.0
+        counts[:1].zero_()
         inv_len = torch.where(counts > 0, 1.0 / counts.clamp(min=1.0), torch.zeros_like(counts))
         tok_inv_len = (inv_len[bucket] * valid_flat.to(torch.float32)).reshape(labels.shape)
         k_seqs = (counts > 0).sum().to(torch.float32)
@@ -1804,6 +1830,31 @@ def run_torch_profiler_summary(
         activities.append(torch.profiler.ProfilerActivity.CUDA)
 
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    if dev.type == "cuda":
+        # Run one untimed warmup step so lazy CUDA module loading does not pollute top kernel stats
+        opt.zero_grad(set_to_none=True)
+        with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=use_bf16):
+            w_logits = model(
+                b_dev.input_ids,
+                b_dev.position_ids,
+                seq_id=b_dev.seq_id,
+                cu_seqlens=b_dev.cu_seqlens,
+                mode=b_dev.mode,
+                max_seqlen=b_dev.max_seqlen,
+                block_mask=b_dev.block_mask,
+            )
+            w_loss = packed_sequence_ce_loss(
+                w_logits,
+                b_dev.labels,
+                loss_reduction=loss_reduction,
+                seq_id=b_dev.seq_id,
+                cu_seqlens=b_dev.cu_seqlens,
+                token_weights=b_dev.token_weights,
+            )
+        w_loss.backward()
+        opt.step()
+        torch.cuda.synchronize()
+
     with torch.profiler.profile(activities=activities, record_shapes=True) as prof:
         opt.zero_grad(set_to_none=True)
         with torch.amp.autocast(
@@ -1832,9 +1883,11 @@ def run_torch_profiler_summary(
             torch.cuda.synchronize()
 
     def _device_us(ev: Any) -> float:
-        return float(
-            getattr(ev, "self_device_time_total", getattr(ev, "self_cuda_time_total", 0.0))
-        )
+        if hasattr(ev, "self_device_time_total"):
+            return float(ev.self_device_time_total)
+        if hasattr(ev, "self_cuda_time_total"):
+            return float(ev.self_cuda_time_total)
+        return float(getattr(ev, "device_time_total", getattr(ev, "cuda_time_total", 0.0)))
 
     sort_fn = (
         (lambda e: (_device_us(e), float(getattr(e, "self_cpu_time_total", 0.0))))
@@ -2054,6 +2107,14 @@ def run_fill_gpu_ablation(
     run_varlen_bf16 = (dev.type == "cuda") if include_varlen_bf16 is None else include_varlen_bf16
     base_warmup = 2 if dev.type == "cuda" else 1
     compile_warmup = 3
+    if dev.type == "cuda" and hasattr(torch, "_dynamo"):
+        torch._dynamo.config.cache_size_limit = max(
+            int(getattr(torch._dynamo.config, "cache_size_limit", 8)), 64
+        )
+        if hasattr(torch._dynamo.config, "accumulated_cache_size_limit"):
+            torch._dynamo.config.accumulated_cache_size_limit = max(
+                int(getattr(torch._dynamo.config, "accumulated_cache_size_limit", 256)), 512
+            )
 
     items = generate_protocol_sequences(
         num_sequences=num_sequences,
@@ -2200,6 +2261,7 @@ def run_fill_gpu_ablation(
     m_f_base = fresh_model()
     try:
         m_f_compiled = torch.compile(m_f_base)
+        f_warmup = max(compile_warmup, len(packed_batches)) if dev.type == "cuda" else compile_warmup
         row_f = _execute_timed_batches(
             "f_packed_torch_compile",
             m_f_compiled,
@@ -2207,7 +2269,7 @@ def run_fill_gpu_ablation(
             lambda: packed_batches,
             dev,
             use_bf16=True,
-            warmup_steps=compile_warmup,
+            warmup_steps=f_warmup,
             peak_flops=peak_flops,
             mfu_na_label=mfu_na_label,
             loss_reduction=loss_reduction,
@@ -2221,10 +2283,18 @@ def run_fill_gpu_ablation(
         packed_varlen_batches = build_batches_from_items(
             items, "packed_varlen", pack_len=pack_len, pack_rows_per_batch=pack_rows_per_batch
         )
+        if _FLASH_ATTN_VARLEN_FUNC is None:
+            # Set constant upper bound pack_len so torch.compile never re-specializes per batch max_seqlen int
+            for pvb in packed_varlen_batches:
+                pvb.max_seqlen = pack_len
         varlen_kernel_note = (
             "flash_attn_varlen_func BF16"
             if (_FLASH_ATTN_VARLEN_FUNC is not None and dev.type == "cuda")
-            else "BF16 packed_varlen jagged SDPA"
+            else (
+                "PyTorch cu128 varlen_attn (FlashAttention-2 BF16)"
+                if (_TORCH_VARLEN_ATTN is not None and dev.type == "cuda")
+                else "BF16 packed_varlen jagged SDPA"
+            )
         )
         m_e2 = fresh_model()
         rows.append(
@@ -2244,7 +2314,16 @@ def run_fill_gpu_ablation(
         )
         m_f2_base = fresh_model()
         try:
-            m_f2_compiled = torch.compile(m_f2_base)
+            m_f2_compiled = (
+                torch.compile(m_f2_base, dynamic=True)
+                if dev.type == "cuda"
+                else torch.compile(m_f2_base)
+            )
+            f2_warmup = (
+                max(compile_warmup, len(packed_varlen_batches))
+                if dev.type == "cuda"
+                else compile_warmup
+            )
             rows.append(
                 _execute_timed_batches(
                     "f2_varlen_bf16_compile",
@@ -2253,7 +2332,7 @@ def run_fill_gpu_ablation(
                     lambda: packed_varlen_batches,
                     dev,
                     use_bf16=True,
-                    warmup_steps=compile_warmup,
+                    warmup_steps=f2_warmup,
                     peak_flops=peak_flops,
                     mfu_na_label=mfu_na_label,
                     loss_reduction=loss_reduction,
@@ -2344,6 +2423,11 @@ def run_fill_gpu_ablation(
                 if flex_info.get("compiled_ok")
                 else "FlexAttention W=64+G=4 (cached BlockMask)"
             )
+            h_warmup = (
+                max(compile_warmup, len(premasked_batches))
+                if (flex_info.get("compiled_ok") and dev.type == "cuda")
+                else (compile_warmup if flex_info.get("compiled_ok") else base_warmup)
+            )
             rows.append(
                 _execute_timed_batches(
                     "h_block_sparse_bf16",
@@ -2352,7 +2436,7 @@ def run_fill_gpu_ablation(
                     lambda: premasked_batches,
                     dev,
                     use_bf16=True,
-                    warmup_steps=(compile_warmup if flex_info.get("compiled_ok") else base_warmup),
+                    warmup_steps=h_warmup,
                     peak_flops=peak_flops,
                     mfu_na_label=mfu_na_label,
                     loss_reduction=loss_reduction,

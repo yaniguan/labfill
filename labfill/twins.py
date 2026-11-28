@@ -100,7 +100,7 @@ def _insert_step_before(
     b, t_plus = ext.op.shape
     dev = ext.device
     cols = torch.arange(t_plus, device=dev).unsqueeze(0).expand(b, t_plus)
-    pos_u = pos.clamp(0, t_plus - 1).unsqueeze(1)
+    pos_u = pos.to(dev).clamp(0, t_plus - 1).unsqueeze(1)
 
     # For c < pos: take ext[:, c]; for c == pos: inserted; for c > pos: take ext[:, c - 1]
     src_gather = torch.where(cols < pos_u, cols, (cols - 1).clamp(min=0))
@@ -116,16 +116,17 @@ def _insert_step_before(
     out_pad = ext.pad_mask.gather(1, src_gather)
 
     at_pos = cols == pos_u
-    z = torch.zeros_like(new_op)
-    s_val = new_src if new_src is not None else z
-    d_val = new_dst if new_dst is not None else z
-    v_val = new_vol if new_vol is not None else z
-    t_val = new_temp if new_temp is not None else z
-    dur_val = new_dur if new_dur is not None else z
-    pip_val = new_pip if new_pip is not None else z
-    rpm_val = new_rpm if new_rpm is not None else z
+    op_dev = new_op.to(dev)
+    z = torch.zeros_like(op_dev)
+    s_val = new_src.to(dev) if new_src is not None else z
+    d_val = new_dst.to(dev) if new_dst is not None else z
+    v_val = new_vol.to(dev) if new_vol is not None else z
+    t_val = new_temp.to(dev) if new_temp is not None else z
+    dur_val = new_dur.to(dev) if new_dur is not None else z
+    pip_val = new_pip.to(dev) if new_pip is not None else z
+    rpm_val = new_rpm.to(dev) if new_rpm is not None else z
 
-    out_op = torch.where(at_pos, new_op.unsqueeze(1), out_op)
+    out_op = torch.where(at_pos, op_dev.unsqueeze(1), out_op)
     out_src = torch.where(at_pos, s_val.unsqueeze(1), out_src)
     out_dst = torch.where(at_pos, d_val.unsqueeze(1), out_dst)
     out_vol = torch.where(at_pos, v_val.unsqueeze(1), out_vol)
@@ -408,7 +409,7 @@ def sample_noisy_candidates(
                 arr[k5, s5] = arr[k5, s5 + 1]
                 arr[k5, s5 + 1] = tmp
 
-    dev = st.device if device is None else torch.device(device)
+    dev = default_device(device)
     return st.to(dev), pr.to(dev)
 
 
@@ -420,7 +421,8 @@ def generate_check_keep(
     device: str | torch.device | None = None,
 ) -> GenerateKeepResult:
     """Generate N candidates, run batched checker, and keep only valid protocols."""
-    if device is not None and torch.device(device).type == "cuda":
+    dev = default_device(device)
+    if dev.type == "cuda":
         torch.cuda.synchronize()
     t0 = time.perf_counter()
 
@@ -429,7 +431,7 @@ def generate_check_keep(
         max_steps=max_steps,
         mutation_rate=mutation_rate,
         seed=seed,
-        device=device,
+        device=dev,
     )
     res: CheckResult = check_protocols_batched(st, pr)
     keep_idx = res.ok.nonzero(as_tuple=False).squeeze(1)

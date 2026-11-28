@@ -153,7 +153,8 @@ def test_deleting_a_transfer_is_not_counted_as_repair() -> None:
                 {"op": OP_TRANSFER, "pipette": PIP_P20, "src": 0, "dst": 0, "vol": 100},
                 {"op": OP_DROP_TIP},
             ]
-        ]
+        ],
+        device=st.device,
     )
     rr = batched_repair(st, pr, num_edits=24)
     assert rr.num_repaired == 0
@@ -187,7 +188,8 @@ def test_make_error_twin_absent_op_raises_and_lengths_normalized() -> None:
         frozen=torch.zeros((1, 2), dtype=torch.bool),
     )
     pr_xfer0 = ProtocolBatch.from_steps_list(
-        [[{"op": OP_TRANSFER, "pipette": PIP_P20, "src": 0, "dst": 1, "vol": ul(10)}]]
+        [[{"op": OP_TRANSFER, "pipette": PIP_P20, "src": 0, "dst": 1, "vol": ul(10)}]],
+        device=st_min.device,
     )
     with pytest.raises(ValueError, match="step 0"):
         make_error_twin(st_min, pr_xfer0, "swapped_steps")
@@ -314,9 +316,10 @@ def test_step_index_alignment_across_all_seven_twin_types_and_dpo_roundtrip(tmp_
 
     # Non-projected failure op (e.g. duplicate seal -> ERR_SEALED on 'seal' step) sets twinstep_step_index=None
     pr_dup_seal = ProtocolBatch.from_steps_list(
-        [[{"op": OP_SEAL, "src": 3}, {"op": OP_SEAL, "src": 3}]]
+        [[{"op": OP_SEAL, "src": 3}, {"op": OP_SEAL, "src": 3}]],
+        device=st.device,
     )
-    st_one = st.index_select(torch.tensor([0]))
+    st_one = st.index_select(torch.tensor([0], device=st.device))
     rec_np = to_twinstep_records(st_one, pr_dup_seal, error_type="dup_seal")[0]
     assert rec_np["step_index"] == 1
     assert rec_np["corrupted_steps"][1]["op"] == "seal"
@@ -344,7 +347,10 @@ def test_repair_exact_recovery_prior_seal_removal_and_assay_temps() -> None:
         sealed=torch.zeros((1, 1), dtype=torch.bool),
         frozen=torch.zeros((1, 1), dtype=torch.bool),
     )
-    pr_hot = ProtocolBatch.from_steps_list([[{"op": OP_INCUBATE, "src": 0, "temp": 120, "duration": 45}]])
+    pr_hot = ProtocolBatch.from_steps_list(
+        [[{"op": OP_INCUBATE, "src": 0, "temp": 120, "duration": 45}]],
+        device=st_unsealed.device,
+    )
     rr_hot = batched_repair(st_unsealed, pr_hot)
     assert rr_hot.repair_rate == 1.0
     assert protocol_field_edit_distance([{"op": "seal", "src": 0, "dst": 0, "vol": 0, "temp": 0, "duration": 0, "pipette": "NONE", "rpm": 0}], []) == 8

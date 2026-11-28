@@ -1,0 +1,163 @@
+{
+  "machine": {
+    "date": "2026-11-28",
+    "device_type": "cuda",
+    "cpu_model": "AMD EPYC 7542 32-Core Processor",
+    "cpu_cores": 32,
+    "torch_num_threads": 4,
+    "cpu_isa_highlights": [
+      "avx2"
+    ],
+    "python_version": "3.11.18",
+    "torch_version": "2.11.0+cu128",
+    "cuda_version": "12.8",
+    "flash_attn_available": false,
+    "torch_varlen_attn_available": true,
+    "numpy_version": "2.2.6",
+    "load_avg_1_5_15_at_start": [
+      6.47,
+      6.74,
+      5.24
+    ],
+    "cuda_available": true,
+    "gpu_name": "NVIDIA A100-SXM4-40GB",
+    "gpu_compute_capability": "8.0",
+    "gpu_vram_mb": 40441,
+    "nvidia_smi_telemetry": {
+      "driver_version": "595.58.03",
+      "sm_clock_mhz": "1095",
+      "sm_max_clock_mhz": "1410",
+      "power_draw_w": "64.17",
+      "power_limit_w": "400.00"
+    }
+  },
+  "wall_sec": 9.88,
+  "result": {
+    "false_positive_rate_on_valid": 0.0,
+    "generate_check_keep": {
+      "num_candidates": 4096,
+      "kept_fraction": 0.771,
+      "cpu_candidates_per_sec": "not yet measured",
+      "gpu_candidates_per_sec": 33657.6,
+      "sample_rejection_counts": {
+        "no_tip": 308,
+        "tip_already_on": 166,
+        "bad_pipette": 164,
+        "same_container": 10,
+        "sealed": 13,
+        "not_sealed": 57,
+        "frozen": 85,
+        "not_enough": 32,
+        "bad_temp": 81,
+        "unbalanced": 22
+      }
+    },
+    "twins_and_repair": [
+      {
+        "error_type": "overflow",
+        "detection_recall": 1.0,
+        "primary_code_match": 1.0,
+        "repair_rate_k24": 1.0,
+        "passes_checker_after_1_edit": 1.0,
+        "exact_recovery_rate": 0.0,
+        "mean_field_edit_distance": 1.438,
+        "repair_edit_type_counts": {
+          "clamp_volume": 128
+        },
+        "fixed_only_by_intent_change": 0,
+        "repair_cpu_proto_per_sec": "not yet measured",
+        "repair_gpu_proto_per_sec": 504.4
+      },
+      {
+        "error_type": "wrong_pipette",
+        "detection_recall": 1.0,
+        "primary_code_match": 1.0,
+        "repair_rate_k24": 1.0,
+        "passes_checker_after_1_edit": 1.0,
+        "exact_recovery_rate": 1.0,
+        "mean_field_edit_distance": 0.0,
+        "repair_edit_type_counts": {
+          "set_pipette": 128
+        },
+        "fixed_only_by_intent_change": 0,
+        "repair_cpu_proto_per_sec": "not yet measured",
+        "repair_gpu_proto_per_sec": 503.7
+      },
+      {
+        "error_type": "missing_tip",
+        "detection_recall": 1.0,
+        "primary_code_match": 1.0,
+        "repair_rate_k24": 1.0,
+        "passes_checker_after_1_edit": 1.0,
+        "exact_recovery_rate": 1.0,
+        "mean_field_edit_distance": 0.0,
+        "repair_edit_type_counts": {
+          "insert_step": 128
+        },
+        "fixed_only_by_intent_change": 0,
+        "repair_cpu_proto_per_sec": "not yet measured",
+        "repair_gpu_proto_per_sec": 503.7
+      },
+      {
+        "error_type": "skip_thaw",
+        "detection_recall": 1.0,
+        "primary_code_match": 1.0,
+        "repair_rate_k24": 1.0,
+        "passes_checker_after_1_edit": 1.0,
+        "exact_recovery_rate": 0.3281,
+        "mean_field_edit_distance": 0.672,
+        "repair_edit_type_counts": {
+          "insert_step": 128
+        },
+        "fixed_only_by_intent_change": 0,
+        "repair_cpu_proto_per_sec": "not yet measured",
+        "repair_gpu_proto_per_sec": 503.2
+      },
+      {
+        "error_type": "sealed_plate",
+        "detection_recall": 1.0,
+        "primary_code_match": 1.0,
+        "repair_rate_k24": 1.0,
+        "passes_checker_after_1_edit": 1.0,
+        "exact_recovery_rate": 1.0,
+        "mean_field_edit_distance": 0.0,
+        "repair_edit_type_counts": {
+          "delete_prior_seal": 128
+        },
+        "fixed_only_by_intent_change": 0,
+        "repair_cpu_proto_per_sec": "not yet measured",
+        "repair_gpu_proto_per_sec": 503.5
+      },
+      {
+        "error_type": "bad_temp",
+        "detection_recall": 1.0,
+        "primary_code_match": 1.0,
+        "repair_rate_k24": 1.0,
+        "passes_checker_after_1_edit": 1.0,
+        "exact_recovery_rate": 0.0078,
+        "mean_field_edit_distance": 1.117,
+        "repair_edit_type_counts": {
+          "fix_incubate": 128
+        },
+        "fixed_only_by_intent_change": 0,
+        "repair_cpu_proto_per_sec": "not yet measured",
+        "repair_gpu_proto_per_sec": 504.0
+      },
+      {
+        "error_type": "swapped_steps",
+        "detection_recall": 1.0,
+        "primary_code_match": "n/a",
+        "repair_rate_k24": 1.0,
+        "passes_checker_after_1_edit": 1.0,
+        "exact_recovery_rate": 1.0,
+        "mean_field_edit_distance": 0.0,
+        "repair_edit_type_counts": {
+          "swap_adjacent": 128
+        },
+        "fixed_only_by_intent_change": 0,
+        "repair_cpu_proto_per_sec": "not yet measured",
+        "repair_gpu_proto_per_sec": 503.7
+      }
+    ]
+  }
+}
