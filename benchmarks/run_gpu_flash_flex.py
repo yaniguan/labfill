@@ -28,6 +28,7 @@ if str(REPO_ROOT) not in sys.path:
 import torch
 
 from benchmarks.run_all import (
+    _query_nvidia_smi,
     assemble_payload,
     build_recipe_runners,
     format_markdown_report,
@@ -74,9 +75,15 @@ def main() -> None:
     loaded = {}
     for idx, (key, (title, fn)) in enumerate(runners.items(), 1):
         print(f"  [{idx}/{len(runners)}] {title}...", flush=True)
+        rec_machine = read_cpu_info(dev)
         t0 = time.perf_counter()
         res = fn(dev)
-        entry = {"machine": machine, "wall_sec": round(time.perf_counter() - t0, 2), "result": res}
+        wall_s = round(time.perf_counter() - t0, 2)
+        active_smi = _query_nvidia_smi()
+        if active_smi is not None:
+            rec_machine["nvidia_smi_telemetry"] = active_smi
+            machine["nvidia_smi_telemetry"] = active_smi
+        entry = {"machine": rec_machine, "wall_sec": wall_s, "result": res}
         (part_dir / f"{key}.json").write_text(json.dumps(entry, indent=2) + "\n", encoding="utf-8")
         loaded[key] = entry
 

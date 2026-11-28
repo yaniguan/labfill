@@ -55,7 +55,7 @@ def test_serial_dilution_expected_final_volumes() -> None:
 
     # Cols 2..8 get dv diluent, col 1 gets 2*dv stock, each serial step moves dv right and
     # the last column discards dv: every active well ends at exactly dv
-    expected = torch.zeros((16, 8, 12), dtype=torch.int64)
+    expected = torch.zeros((16, 8, 12), dtype=torch.int64, device=st.device)
     expected[:, :rows, :8] = dv.view(16, 1, 1)
     assert torch.equal(res.well_volumes_tenths_ul, expected)
 

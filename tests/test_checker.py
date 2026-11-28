@@ -168,7 +168,7 @@ def test_python_vs_batched_equivalence_on_thousands_of_random_protocols() -> Non
 
 
 def test_initial_state_invariants_rejected_even_on_noop() -> None:
-    noop_proto = ProtocolBatch.from_steps_list([[]] * 4)
+    noop_proto = ProtocolBatch.from_steps_list([[]] * 4, device="cpu")
     st = LabStateBatch(
         volume=torch.tensor(
             [
@@ -217,7 +217,7 @@ def test_empty_batch_zero_containers_and_mismatch_guards() -> None:
         sealed=torch.zeros((0, 4), dtype=torch.bool),
         frozen=torch.zeros((0, 4), dtype=torch.bool),
     )
-    pr_empty = ProtocolBatch.from_steps_list([])
+    pr_empty = ProtocolBatch.from_steps_list([], device="cpu")
     rb = check_protocols_batched(st_empty, pr_empty)
     rp = check_protocols_python(st_empty, pr_empty)
     assert rb.ok.shape == (0,)
@@ -229,7 +229,7 @@ def test_empty_batch_zero_containers_and_mismatch_guards() -> None:
         sealed=torch.zeros((2, 0), dtype=torch.bool),
         frozen=torch.zeros((2, 0), dtype=torch.bool),
     )
-    pr_two = ProtocolBatch.from_steps_list([[], []])
+    pr_two = ProtocolBatch.from_steps_list([[], []], device="cpu")
     with pytest.raises(ValueError, match="at least 1 container"):
         check_protocols_batched(st_zero_c, pr_two)
     with pytest.raises(ValueError, match="at least 1 container"):
@@ -276,7 +276,7 @@ def test_broken_back_up_row_serial_dilution_concentration_guard() -> None:
         {"op": OP_DROP_TIP},
     ]
 
-    protos = ProtocolBatch.from_steps_list([forward_steps, back_up_row_steps])
+    protos = ProtocolBatch.from_steps_list([forward_steps, back_up_row_steps], device=st.device)
     st2 = st.repeat_batch(2)
     rb = check_protocols_batched(st2, protos)
     rp = check_protocols_python(st2, protos)
@@ -298,7 +298,7 @@ def test_incubate_thaw_and_high_temp_seal_preconditions() -> None:
         # Redundant OP_THAW on already-thawed container 0 fails with ERR_FROZEN
         ([{"op": OP_THAW, "src": 0}], ERR_FROZEN),
     ]
-    protos = ProtocolBatch.from_steps_list([c[0] for c in cases])
+    protos = ProtocolBatch.from_steps_list([c[0] for c in cases], device=st.device)
     st_b = st.repeat_batch(len(cases))
     rb = check_protocols_batched(st_b, protos)
     rp = check_protocols_python(st_b, protos)
@@ -331,7 +331,7 @@ def test_large_reservoir_back_transfer_no_int64_overflow() -> None:
         reagent_mask=torch.tensor([[0b11, 0b01]] * len(fixed_pairs), dtype=torch.int64),
         diluent_mask=1,
     )
-    pr_fixed = ProtocolBatch.from_steps_list([repro_steps] * len(fixed_pairs))
+    pr_fixed = ProtocolBatch.from_steps_list([repro_steps] * len(fixed_pairs), device=st_fixed.device)
     rb_f = check_protocols_batched(st_fixed, pr_fixed)
     rp_f = check_protocols_python(st_fixed, pr_fixed)
     assert rb_f.err_code.tolist() == [ERR_CONTAMINATED] * len(fixed_pairs)
@@ -362,7 +362,7 @@ def test_large_reservoir_back_transfer_no_int64_overflow() -> None:
         reagent_mask=rmask,
         diluent_mask=1,
     )
-    pr_rand = ProtocolBatch.from_steps_list([repro_steps] * n_rand)
+    pr_rand = ProtocolBatch.from_steps_list([repro_steps] * n_rand, device=st_rand.device)
     rb_r = check_protocols_batched(st_rand, pr_rand)
     rp_r = check_protocols_python(st_rand, pr_rand)
     assert torch.equal(rb_r.ok, rp_r.ok)

@@ -163,3 +163,48 @@ def test_seeded_readme_and_json_numbers_match_live_code() -> None:
     res5 = rehearse_96well_protocols(st5, pr5)
     assert pr5.max_steps == r5_json["steps_per_plate"]
     assert bool(res5.volume_conserved.all().item()) is True and r5_json["volume_conserved"] is True
+
+
+def test_gpu_report_and_readme_numbers_match() -> None:
+    """Issue #35: verify committed single-A100 GPU benchmark JSON matches README and docs with zero placeholders."""
+    gpu_candidates = sorted((REPO_ROOT / "benchmarks" / "results").glob("gpu_*.json"))
+    assert gpu_candidates, "Missing benchmarks/results/gpu_*.json single-GPU benchmark report"
+    gpu_report = json.loads(gpu_candidates[-1].read_text(encoding="utf-8"))
+
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    arch_doc = (REPO_ROOT / "docs" / "ARCHITECTURE_AND_HISTORY.md").read_text(encoding="utf-8")
+    design_doc = (REPO_ROOT / "docs" / "DESIGN.md").read_text(encoding="utf-8")
+    for doc_name, text in (
+        ("README.md", readme),
+        ("docs/ARCHITECTURE_AND_HISTORY.md", arch_doc),
+        ("docs/DESIGN.md", design_doc),
+    ):
+        assert "PENDING_GPU" not in text, f"Leftover PENDING_GPU in {doc_name}"
+        assert "not yet measured" not in text.lower(), f"Leftover 'not yet measured' in {doc_name}"
+
+    m = gpu_report["machine"]
+    assert m["device_type"] == "cuda" and m["cuda_available"] is True
+    assert "A100" in m["gpu_name"]
+    assert m["gpu_name"] in readme and m["gpu_name"] in arch_doc
+    assert isinstance(m.get("nvidia_smi_telemetry"), dict)
+
+    r4 = gpu_report["recipe4_fill_one_gpu"]
+    assert r4["peak_flops_per_sec"] == pytest.approx(312.0e12)
+    assert len(r4["profiler_top_ops"]) > 0
+    assert r4["profiler_top_ops"][0]["self_cuda_ms"] > 0.0
+
+    md_rows = _parse_md_table_rows(readme)
+    for row in r4["ablation"]:
+        cfg = row["config"]
+        assert row["status"] == "ok", cfg
+        assert row["mfu"].endswith("%"), (cfg, row["mfu"])
+        assert isinstance(row["gpu_tokens_per_sec"], (int, float)) and row["gpu_tokens_per_sec"] > 0.0
+        assert cfg in md_rows, f"Missing `{cfg}` row in README.md"
+        cells = md_rows[cfg]
+        assert cells[6] == row["mfu"], (cfg, cells[6], row["mfu"])
+        assert cells[7] == f"{row['gpu_tokens_per_sec']:,.1f}", (cfg, cells[7], row["gpu_tokens_per_sec"])
+
+    # Recipe 1 B=16384 GPU throughput & Recipe 5 GPU throughput appear in README
+    r1_16k = [r for r in gpu_report["recipe1_validation"] if r["batch_size"] == 16384][0]
+    assert f"{r1_16k['torch_gpu_proto_per_sec']:,.1f}" in readme
+    assert f"{gpu_report['recipe5_plate_rehearsal']['gpu_plates_per_sec']:,.1f}" in readme

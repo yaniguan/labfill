@@ -1,0 +1,45 @@
+{
+  "machine": {
+    "date": "2026-11-28",
+    "device_type": "cuda",
+    "cpu_model": "AMD EPYC 7542 32-Core Processor",
+    "cpu_cores": 32,
+    "torch_num_threads": 4,
+    "cpu_isa_highlights": [
+      "avx2"
+    ],
+    "python_version": "3.11.18",
+    "torch_version": "2.11.0+cu128",
+    "cuda_version": "12.8",
+    "flash_attn_available": false,
+    "torch_varlen_attn_available": true,
+    "numpy_version": "2.2.6",
+    "load_avg_1_5_15_at_start": [
+      4.36,
+      6.07,
+      5.16
+    ],
+    "cuda_available": true,
+    "gpu_name": "NVIDIA A100-SXM4-40GB",
+    "gpu_compute_capability": "8.0",
+    "gpu_vram_mb": 40441,
+    "nvidia_smi_telemetry": {
+      "driver_version": "595.58.03",
+      "sm_clock_mhz": "1095",
+      "sm_max_clock_mhz": "1410",
+      "power_draw_w": "63.51",
+      "power_limit_w": "400.00"
+    }
+  },
+  "wall_sec": 3.54,
+  "result": {
+    "batch_plates": 128,
+    "steps_per_plate": 104,
+    "all_valid": true,
+    "volume_conserved": true,
+    "cpu_plates_per_sec": "not yet measured",
+    "cpu_time_ms": "not yet measured",
+    "gpu_plates_per_sec": 181.2,
+    "gpu_time_ms": 706.54
+  }
+}

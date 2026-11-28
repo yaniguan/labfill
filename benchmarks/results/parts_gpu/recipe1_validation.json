@@ -1,0 +1,77 @@
+{
+  "machine": {
+    "date": "2026-11-28",
+    "device_type": "cuda",
+    "cpu_model": "AMD EPYC 7542 32-Core Processor",
+    "cpu_cores": 32,
+    "torch_num_threads": 4,
+    "cpu_isa_highlights": [
+      "avx2"
+    ],
+    "python_version": "3.11.18",
+    "torch_version": "2.11.0+cu128",
+    "cuda_version": "12.8",
+    "flash_attn_available": false,
+    "torch_varlen_attn_available": true,
+    "numpy_version": "2.2.6",
+    "load_avg_1_5_15_at_start": [
+      6.86,
+      6.82,
+      5.26
+    ],
+    "cuda_available": true,
+    "gpu_name": "NVIDIA A100-SXM4-40GB",
+    "gpu_compute_capability": "8.0",
+    "gpu_vram_mb": 40441,
+    "nvidia_smi_telemetry": {
+      "driver_version": "595.58.03",
+      "sm_clock_mhz": "1125",
+      "sm_max_clock_mhz": "1410",
+      "power_draw_w": "62.69",
+      "power_limit_w": "400.00"
+    }
+  },
+  "wall_sec": 5.26,
+  "result": [
+    {
+      "batch_size": 1,
+      "python_proto_per_sec": 63012.1,
+      "python_ms": 0.016,
+      "torch_cpu_proto_per_sec": "not yet measured",
+      "torch_cpu_ms": "not yet measured",
+      "torch_vs_python_ratio": 0.0,
+      "torch_gpu_proto_per_sec": 8.9,
+      "torch_gpu_ms": 112.974
+    },
+    {
+      "batch_size": 64,
+      "python_proto_per_sec": 76270.8,
+      "python_ms": 0.839,
+      "torch_cpu_proto_per_sec": "not yet measured",
+      "torch_cpu_ms": "not yet measured",
+      "torch_vs_python_ratio": 0.007,
+      "torch_gpu_proto_per_sec": 562.9,
+      "torch_gpu_ms": 113.693
+    },
+    {
+      "batch_size": 1024,
+      "python_proto_per_sec": 74864.8,
+      "python_ms": 13.678,
+      "torch_cpu_proto_per_sec": "not yet measured",
+      "torch_cpu_ms": "not yet measured",
+      "torch_vs_python_ratio": 0.119,
+      "torch_gpu_proto_per_sec": 8930.5,
+      "torch_gpu_ms": 114.663
+    },
+    {
+      "batch_size": 16384,
+      "python_proto_per_sec": 49743.0,
+      "python_ms": 329.373,
+      "torch_cpu_proto_per_sec": "not yet measured",
+      "torch_cpu_ms": "not yet measured",
+      "torch_vs_python_ratio": 2.869,
+      "torch_gpu_proto_per_sec": 142731.0,
+      "torch_gpu_ms": 114.789
+    }
+  ]
+}

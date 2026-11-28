@@ -29,6 +29,7 @@ from labfill.checker import (
 )
 from labfill.fill_gpu import (
     _FLASH_ATTN_VARLEN_FUNC,
+    _TORCH_VARLEN_ATTN,
     AblationRow,
     detect_gpu_peak_flops,
     run_fill_gpu_ablation,
@@ -127,6 +128,7 @@ def read_cpu_info(dev: torch.device | None = None) -> dict[str, Any]:
         "torch_version": torch.__version__,
         "cuda_version": torch.version.cuda,
         "flash_attn_available": _FLASH_ATTN_VARLEN_FUNC is not None,
+        "torch_varlen_attn_available": _TORCH_VARLEN_ATTN is not None,
         "numpy_version": np.__version__,
         "load_avg_1_5_15_at_start": load_avg,
         "cuda_available": use_cuda_meta,
@@ -526,11 +528,31 @@ def format_markdown_report(payload: dict[str, Any]) -> str:
     lines.append(f"- **Software**: Python {m['python_version']}, PyTorch {m['torch_version']}, NumPy {m['numpy_version']}")
     if gpu_measured:
         gpu_extra = ""
+        if m.get("gpu_compute_capability"):
+            gpu_extra += f" (CC {m['gpu_compute_capability']})"
         if m.get("cuda_version"):
             gpu_extra += f", CUDA {m['cuda_version']}"
         if m.get("gpu_vram_mb"):
             gpu_extra += f", {m['gpu_vram_mb']} MB VRAM"
-        lines.append(f"- **GPU**: {m['gpu_name']}{gpu_extra}\n")
+        lines.append(f"- **GPU**: {m['gpu_name']}{gpu_extra}")
+        smi = m.get("nvidia_smi_telemetry")
+        if isinstance(smi, dict):
+            lines.append(
+                f"- **GPU Driver & Telemetry**: Driver `{smi.get('driver_version', 'n/a')}`, "
+                f"SM clock `{smi.get('sm_clock_mhz', 'n/a')}` / `{smi.get('sm_max_clock_mhz', 'n/a')}` MHz, "
+                f"power `{smi.get('power_draw_w', 'n/a')}` / `{smi.get('power_limit_w', 'n/a')}` W"
+            )
+        fa_avail = m.get("flash_attn_available")
+        va_avail = m.get("torch_varlen_attn_available")
+        flex_probe = payload.get("recipe4_fill_one_gpu", {}).get("flex_attention_probe", {})
+        if fa_avail is not None or flex_probe:
+            flex_note = flex_probe.get("note", "n/a")
+            va_part = f", `torch.nn.attention.varlen.varlen_attn`=`{va_avail}`" if va_avail is not None else ""
+            lines.append(
+                f"- **Attention Kernels**: `flash_attn_varlen_func`=`{fa_avail}`{va_part}, FlexAttention=`{flex_note}`\n"
+            )
+        else:
+            lines.append("")
     else:
         lines.append(f"- **GPU**: {m['gpu_name']} (all GPU columns below: `not yet measured`)\n")
 
@@ -546,14 +568,17 @@ def format_markdown_report(payload: dict[str, Any]) -> str:
 
     # Recipe 1
     lines.append("## Recipe 1: Batched Protocol Validation (T=24 steps, C=8 containers)\n")
-    lines.append("| Batch B | Plain Python (proto/s) | Batched Torch CPU (proto/s) | Torch / Python | Batched Torch GPU (proto/s) |")
-    lines.append("|---:|---:|---:|---:|---|")
+    lines.append(
+        "| Batch B | Plain Python (proto/s) | Batched Torch CPU (proto/s) | Torch / Python | Batched Torch GPU (proto/s) | Batched Torch GPU (ms) |"
+    )
+    lines.append("|---:|---:|---:|---:|---|---:|")
     for r in payload["recipe1_validation"]:
         lines.append(
             f"| {r['batch_size']} | {_fmt_num(r['python_proto_per_sec'], ',.1f')} | "
             f"{_fmt_num(r['torch_cpu_proto_per_sec'], ',.1f')} | "
             f"{_fmt_num(r['torch_vs_python_ratio'], '.2f', 'x')} | "
-            f"{_fmt_num(r['torch_gpu_proto_per_sec'], ',.1f')} |"
+            f"{_fmt_num(r['torch_gpu_proto_per_sec'], ',.1f')} | "
+            f"{_fmt_num(r.get('torch_gpu_ms', 'not yet measured'), '.3f')} |"
         )
     lines.append("")
 
@@ -643,15 +668,30 @@ def format_markdown_report(payload: dict[str, Any]) -> str:
             )
     lines.append("")
 
+    prof_ops = r4.get("profiler_top_ops") or []
+    if prof_ops:
+        lines.append("### Top `torch.profiler` Operators (1 Warmed Step)\n")
+        lines.append("| Operator | Calls | Self CUDA (ms) | Self CPU (ms) |")
+        lines.append("|---|---:|---:|---:|")
+        for pop in prof_ops:
+            lines.append(
+                f"| `{pop['op']}` | {pop['calls']} | "
+                f"{_fmt_num(pop.get('self_cuda_ms', 0.0), '.3f')} | "
+                f"{_fmt_num(pop.get('self_cpu_ms', 0.0), '.3f')} |"
+            )
+        lines.append("")
+
     # Recipe 5
     r5 = payload["recipe5_plate_rehearsal"]
     lines.append("## Recipe 5: Batched 96-Well Plate Rehearsal\n")
-    lines.append("| Batch Plates | Steps / Plate | Volume Conserved (sanity check, true by construction) | CPU (plates/s) | CPU Time (ms) | GPU (plates/s) |")
-    lines.append("|---:|---:|---|---:|---:|---|")
+    lines.append(
+        "| Batch Plates | Steps / Plate | Volume Conserved (sanity check, true by construction) | CPU (plates/s) | CPU Time (ms) | GPU (plates/s) | GPU Time (ms) |"
+    )
+    lines.append("|---:|---:|---|---:|---:|---|---:|")
     lines.append(
         f"| {r5['batch_plates']} | {r5['steps_per_plate']} | `{r5['volume_conserved']}` | "
         f"{_fmt_num(r5['cpu_plates_per_sec'], ',.1f')} | {_fmt_num(r5['cpu_time_ms'], '.2f')} | "
-        f"{_fmt_num(r5['gpu_plates_per_sec'], ',.1f')} |"
+        f"{_fmt_num(r5['gpu_plates_per_sec'], ',.1f')} | {_fmt_num(r5.get('gpu_time_ms', 'not yet measured'), '.2f')} |"
     )
     lines.append("")
     return "\n".join(lines)
@@ -832,11 +872,18 @@ def main() -> None:
                 continue
         title, fn = runners[key]
         print(f"  [{i}/{len(keys)}] {title}...", flush=True)
+        rec_machine = read_cpu_info(dev)
         t0 = time.perf_counter()
         res = fn(dev)
+        wall_s = round(time.perf_counter() - t0, 2)
+        if dev.type == "cuda":
+            active_smi = _query_nvidia_smi()
+            if active_smi is not None:
+                rec_machine["nvidia_smi_telemetry"] = active_smi
+                machine["nvidia_smi_telemetry"] = active_smi
         part.write_text(
             json.dumps(
-                {"machine": machine, "wall_sec": round(time.perf_counter() - t0, 2), "result": res},
+                {"machine": rec_machine, "wall_sec": wall_s, "result": res},
                 indent=2,
             )
             + "\n",

@@ -74,7 +74,8 @@ def test_dag_validation_rejects_cycles_and_out_of_bounds_edges() -> None:
         frozen=torch.zeros((1, 2), dtype=torch.bool),
     )
     pr2 = ProtocolBatch.from_steps_list(
-        [[{"op": OP_PICK_TIP}, {"op": OP_TRANSFER, "pipette": PIP_P20, "src": 0, "dst": 1, "vol": ul(10)}]]
+        [[{"op": OP_PICK_TIP}, {"op": OP_TRANSFER, "pipette": PIP_P20, "src": 0, "dst": 1, "vol": ul(10)}]],
+        device=st2.device,
     )
     dangling = StepDAGProblem(init_state=st2, steps=pr2, edges=[(0, 1)])
     assert batched_beam_plan_dag(dangling, beam_width=4, require_tip_dropped=False).found is True

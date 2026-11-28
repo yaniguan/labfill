@@ -290,7 +290,7 @@ def test_cuda_graph_runner_static_seq_id_reset_without_cuda() -> None:
     assert loss == 0.5
     assert runner.static_seq_id.tolist() == [[1] * 8]
 
-    # Small dataset with pack_rows_per_batch=10 (so full_packed is empty) still returns all 10 rows
+    # Small dataset with pack_rows_per_batch=10 (so full_packed is empty) still returns all expected rows
     rows_small, _, _ = run_fill_gpu_ablation(
         num_sequences=8,
         batch_size=4,
@@ -302,7 +302,8 @@ def test_cuda_graph_runner_static_seq_id_reset_without_cuda() -> None:
         slow_work_iters=5,
         seed=0,
     )
-    assert len(rows_small) == 10
+    expected_len = 12 if torch.cuda.is_available() else 10
+    assert len(rows_small) == expected_len
     assert rows_small[-1].config == "i_cuda_graphs"
 
 
@@ -319,7 +320,8 @@ def test_ablation_harness_end_to_end_tiny() -> None:
         peak_flops=None,
         seed=0,
     )
-    assert len(rows) == 10
+    expected_len = 12 if torch.cuda.is_available() else 10
+    assert len(rows) == expected_len
     by_name = {r.config: r for r in rows}
     assert by_name["a_padded_baseline"].status == "ok"
     assert by_name["b_length_bucketed"].useful_token_fraction > by_name["a_padded_baseline"].useful_token_fraction
