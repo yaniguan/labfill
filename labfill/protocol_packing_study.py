@@ -43,6 +43,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
+from labfill.fast_packer import build_csr_cu_seqlens_and_position_ids
 from labfill.fill_gpu import (
     _FLASH_ATTN_VARLEN_FUNC,
     _TORCH_VARLEN_ATTN,
@@ -54,7 +55,6 @@ from labfill.fill_gpu import (
     SEP_TOKEN_ID,
     TransformerBlock,
     build_block_diag_mask,
-    build_cu_seqlens,
     detect_gpu_peak_flops,
     pack_lengths_obfd,
     packed_sequence_ce_loss,
@@ -770,11 +770,12 @@ def materialize_obfd_bin_group(
     bin_cap_toks = len(bin_group) * pack_seq_len
 
     if use_varlen:
-        toks_1d = torch.cat([torch.tensor(it.tokens, dtype=torch.int64) for it in flat_items], dim=0)
-        lm_1d = torch.cat([torch.tensor(it.lm_labels, dtype=torch.int64) for it in flat_items], dim=0)
-        err_1d = torch.cat([torch.tensor(it.err_labels, dtype=torch.int64) for it in flat_items], dim=0)
-        pos_1d = torch.cat([torch.arange(ln, dtype=torch.int64) for ln in flat_lens], dim=0)
-        cu_seq, max_s = build_cu_seqlens(flat_lens)
+        toks_1d = torch.tensor([tok for it in flat_items for tok in it.tokens], dtype=torch.int64)
+        lm_1d = torch.tensor([lbl for it in flat_items for lbl in it.lm_labels], dtype=torch.int64)
+        err_1d = torch.tensor([err for it in flat_items for err in it.err_labels], dtype=torch.int64)
+        cu_i32, pos_i32, max_s = build_csr_cu_seqlens_and_position_ids(flat_lens)
+        pos_1d = torch.from_numpy(pos_i32).to(dtype=torch.int64)
+        cu_seq = torch.from_numpy(cu_i32).to(dtype=torch.int64)
         return StudyPreparedBatch(
             mode="packed_varlen",
             input_ids=toks_1d,
@@ -795,13 +796,14 @@ def materialize_obfd_bin_group(
     chunk_lm = torch.full((r_cnt, pack_seq_len), IGNORE_LABEL, dtype=torch.int64)
     chunk_err = torch.full((r_cnt, pack_seq_len), IGNORE_LABEL, dtype=torch.int64)
     chunk_sid = torch.zeros((r_cnt, pack_seq_len), dtype=torch.int64)
+    arange_row = torch.arange(pack_seq_len, dtype=torch.int64)
 
     for r_idx, b_list in enumerate(bin_group):
         cursor = 0
         for sid_idx, it in enumerate(b_list, start=1):
             n = len(it.tokens)
             chunk_tok[r_idx, cursor : cursor + n] = torch.tensor(it.tokens, dtype=torch.int64)
-            chunk_pos[r_idx, cursor : cursor + n] = torch.arange(n, dtype=torch.int64)
+            chunk_pos[r_idx, cursor : cursor + n] = arange_row[:n]
             chunk_lm[r_idx, cursor : cursor + n] = torch.tensor(it.lm_labels, dtype=torch.int64)
             chunk_err[r_idx, cursor : cursor + n] = torch.tensor(it.err_labels, dtype=torch.int64)
             chunk_sid[r_idx, cursor : cursor + n] = sid_idx
