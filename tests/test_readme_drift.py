@@ -24,6 +24,7 @@ from labfill.protocol import (
     LabStateBatch,
     make_random_valid_protocols,
 )
+from labfill.protocol_packing_study import STUDY_ARMS, STUDY_CORPORA
 from labfill.twins import (
     TWIN_ERROR_TYPES,
     batched_repair,
@@ -208,3 +209,55 @@ def test_gpu_report_and_readme_numbers_match() -> None:
     r1_16k = [r for r in gpu_report["recipe1_validation"] if r["batch_size"] == 16384][0]
     assert f"{r1_16k['torch_gpu_proto_per_sec']:,.1f}" in readme
     assert f"{gpu_report['recipe5_plate_rehearsal']['gpu_plates_per_sec']:,.1f}" in readme
+
+
+def test_protocol_packing_vs_padding_gpu_report_matches_readme() -> None:
+    """Verify 3-seed x 6-arm x 7-suite GPU packing-vs-padding report matches README & docs with zero drift."""
+    json_path = REPO_ROOT / "benchmarks" / "results" / "protocol_packing_vs_padding_gpu.json"
+    md_path = REPO_ROOT / "benchmarks" / "results" / "protocol_packing_vs_padding_gpu.md"
+    assert json_path.is_file() and md_path.is_file()
+
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    arch_doc = (REPO_ROOT / "docs" / "ARCHITECTURE_AND_HISTORY.md").read_text(encoding="utf-8")
+
+    m = payload["machine"]
+    assert m["device_type"] == "cuda" and m["cuda_available"] is True
+    assert m["gpu_name"] in readme and m["gpu_name"] in arch_doc
+
+    cfg = payload["study_config"]
+    assert cfg["epochs"] == 20
+    assert cfg["seeds"] == [0, 1, 2]
+    assert cfg["pack_seq_len"] == 1024
+    assert tuple(cfg["arms"]) == STUDY_ARMS
+    assert tuple(cfg["corpora"]) == STUDY_CORPORA
+
+    corpora_by_name = {c["corpus"]: c for c in payload["corpora"]}
+    assert set(corpora_by_name) == set(STUDY_CORPORA)
+    for cname, crep in corpora_by_name.items():
+        assert crep["zero_train_val_test_overlap"] is True, cname
+        assert len(crep["arms"]) == len(STUDY_ARMS), cname
+        for arow in crep["arms"]:
+            assert arow["num_seeds"] == 3, (cname, arow["arm"])
+
+    mix_arms = {a["arm"]: a for a in corpora_by_name["all_open_protocols_mix"]["arms"]}
+    macro_by_arm = {r["arm"]: r for r in payload["cross_corpus_macro_summary"]}
+    md_rows = _parse_md_table_rows(readme)
+
+    for arm in STUDY_ARMS:
+        assert arm in md_rows, f"Missing `{arm}` row in README.md"
+        cells = md_rows[arm]
+        mrow = macro_by_arm[arm]
+        mix_r = mix_arms[arm]
+        assert cells[1] == f"{mrow['mean_padding_waste_pct']:.1f}%"
+        assert cells[2] == f"{mrow['mean_real_tok_per_sec']:,.1f}"
+        assert cells[3] == f"{mrow['mean_speedup_vs_global_pad']:.2f}x"
+        assert cells[4] == f"{mrow['mean_iso_epoch_test_ppl']:.2f}"
+        assert cells[5] == f"{mrow['mean_iso_epoch_test_acc'] * 100:.1f}%"
+        assert cells[6] == f"{mrow['mean_iso_epoch_test_macro_f1']:.3f}"
+        assert cells[7] == f"{mrow['mean_iso_time_test_ppl']:.2f}"
+        assert cells[8] == f"{mrow['mean_iso_time_test_acc'] * 100:.1f}%"
+        assert cells[9] == f"{mrow['mean_iso_time_test_macro_f1']:.3f}"
+        assert cells[10] == f"{mix_r['iso_epoch_short_nll']['mean']:.4f}"
+        assert cells[11] == f"{mix_r['iso_epoch_long_nll']['mean']:.4f}"
+
