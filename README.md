@@ -9,7 +9,7 @@ single-edit repair, DAG planning, scheduling, and variable-length Transformer tr
 It is a set of short **recipes**: runnable code, tests, and reproducible benchmarks for each.
 Everything runs on CPU. If a GPU is present, the same code uses it (`cuda` if available, else `cpu`).
 
-Status: CPU (`benchmarks/results/cpu_2026-11-26_main_v2.json`) and single-GPU (`benchmarks/results/gpu_2026-11-28.json`, NVIDIA A100-SXM4-40GB, CUDA `12.8`, PyTorch `2.11.0+cu128`) benchmarks measured across all 5 recipes.
+Status: CPU (`benchmarks/results/cpu_2026-11-26_main_v2.json`), single-A100 GPU (`benchmarks/results/gpu_2026-11-28.json`, NVIDIA A100-SXM4-40GB, CUDA `12.8`, PyTorch `2.11.0+cu128`), and 3-seed All-Protocols Naive Padding vs Protocol-Boundary Sequence Packing GPU training benchmarks (`benchmarks/results/protocol_packing_vs_padding_gpu.json`, NVIDIA GeForce RTX 2080 Ti, CUDA `12.8`, PyTorch `2.11.0+cu128`) measured across all recipes and 7 protocol suites.
 
 Part of **[Robot AI Auto-Lab (`auto-lab`)](https://github.com/yaniguan/auto-lab)** ([Project Studio](https://yaniguan.github.io/auto-lab/)) — **Layer `L3 · Post-Training RLVR, Error Twins & GPU Throughput`**.
 
@@ -20,7 +20,7 @@ Full code-level architecture, rule-set delta allowlists, benchmark tables, and c
 - **Object**: Batches wet-lab protocol checks, error-twin generation/repair, DAG beam planning, 96-well rehearsals, and variable-length Transformer training into unit-stride PyTorch tensor ops (`cuda` if available, else `cpu`).
 - **Data**: Deterministic MIT-licensed synthetic protocol suites (`0.1 uL` integer volumes matching LabLean, supporting container volumes/capacities up to `MAX_CONTAINER_VOL_TENTHS_UL = 100,000,000`, i.e., `10,000 mL` / `10.0 L`) plus an open-corpora evaluation pipeline (`labfill/open_corpora.py`, `scripts/fetch_open_corpora.py`) over **5 real public datasets**: `Opentrons/shared-data`, `WLP`, `BioPlanner`, `SMolInstruct`, and `ORD` (cached in gitignored `data/`).
 - **Model**: Sync-free `(T, B)` state-machine checker (16 error codes, 120-bit limb-splitting back-transfer concentration check with zero `int64` overflow), `M x K` (`K=26`) single-edit repair expander, bitmask DAG beam search + `R`-restart simulated annealing, Ding et al. (2024) **`O(N log N)` Segment-Tree Best-Fit-Decreasing (`pack_sequences_obfd`)**, 4-layer `d=256` `ProtocolTransformer` (dense packed, jagged `nested_tensor` / `flash_attn_varlen_func`, tiled `W=64+G=4` & compiled `FlexAttention`), and 96-well solute advection.
-- **Training**: Single-GPU saturation ablation (`a_padded_baseline` through `i_cuda_graphs`, including `e2_packed_varlen_bf16` and `f2_varlen_bf16_compile` via PyTorch `cu128` `varlen_attn` FlashAttention-2 BF16 and cached-`BlockMask` compiled `FlexAttention`) reported as **median and `[min, max]` spread over 5 seeds** with PaLM Appendix B useful-vs-executed FLOP accounting and calibrated `312.00 TFLOPS` A100 BF16 MFU (`824,039.1 tok/s`, `8.76x` speedup, `5.41%` MFU on `i_cuda_graphs`).
+- **Training**: Single-GPU saturation ablation (`a_padded_baseline` through `i_cuda_graphs`, including `e2_packed_varlen_bf16` and `f2_varlen_bf16_compile` via PyTorch `cu128` `varlen_attn` FlashAttention-2 BF16 and cached-`BlockMask` compiled `FlexAttention`) reported as **median and `[min, max]` spread over 5 seeds** (`824,039.1 tok/s`, `8.76x` speedup, `5.41%` MFU on `i_cuda_graphs`), plus a **3-seed x 6-arm x 7-corpus GPU training-performance study** (`labfill/protocol_packing_study.py`, `benchmarks/run_protocol_packing_vs_padding.py`) comparing `naive_global_pad`, `naive_dynamic_pad`, `length_bucketed_pad`, `naive_concat_unmasked`, `protocol_pack_tok_norm`, and per-protocol equal-weight `protocol_pack_seq_norm` under both **Iso-Epoch (`20` epochs)** and **Iso-Time (matched GPU seconds)** regimes.
 - **LabLean Live Conformance**: Bidirectional `.lean` / JSON AST exporter (`labfill/lablean_io.py`) continuously compiled and checked in CI against [`YLM`](https://github.com/yaniguan/YLM) LabLean (`55e817b`, Lean 4.36.0) across **310 protocols**: **0 compile errors**, **105/105** valid protocols accepted by both, **105/105** error twins rejected with the exact same error code, **98/100** random corrupted protocols rejected by both (`85` identical error code), and **2/310** accounted for by the 4 documented rule-set deltas (`unseal`, per-container vs per-reagent `thaw`, high-temp seal / positive duration & RPM, and `5 uL` 2-slot volume vs `100 mg` `n`-slot rotor balance).
 - **Unique Properties**: Exact `0.1 uL` volume and `A1..H12` well-index alignment with [`YLM`](https://github.com/yaniguan/YLM) LabLean, exact compact `step_index` & `twinstep_step_index` error localization, zero cross-sequence attention leakage under packing, and direct verifier-filtering interfaces for [`labbench-posttrain`](https://github.com/yaniguan/labbench-posttrain), [`twinstep`](https://github.com/yaniguan/twinstep), [`lab-attrib`](https://github.com/yaniguan/lab-attrib), [`lab-rehearsal`](https://github.com/yaniguan/lab-rehearsal), [`lab-verify`](https://github.com/yaniguan/lab-verify), [`labshift`](https://github.com/yaniguan/labshift), and [`stepbot`](https://github.com/yaniguan/stepbot).
 
@@ -46,6 +46,7 @@ labfill/
 │   ├── planner.py                   # Checker-gated DAG beam search & parallel SA instrument scheduler
 │   ├── fill_gpu.py                  # ProtocolTransformer, O(N log N) OBFD packing, varlen/FlexAttn/CUDA-Graph
 │   ├── open_corpora.py              # Real public protocol tokenization, OBFD packing & checker evaluation
+│   ├── protocol_packing_study.py    # 6-arm x 7-suite causal LM + step-corruption GPU packing vs padding study
 │   └── plate.py                     # Batched 96-well plate rehearsal & solute concentration tracking
 ├── scripts/
 │   └── fetch_open_corpora.py        # Fetch Opentrons, WLP, BioPlanner, SMolInstruct & ORD into data/
@@ -54,7 +55,8 @@ labfill/
 ├── recipes/                         # Runnable end-to-end recipes (01..05)
 ├── benchmarks/
 │   ├── run_all.py                   # Reproducible 5-seed CPU/CUDA JSON + Markdown benchmark harness
-│   └── run_gpu_flash_flex.py        # Single-A100/H100 FlashAttn/FlexAttn/OBFD benchmark runner
+│   ├── run_gpu_flash_flex.py        # Single-A100/H100 FlashAttn/FlexAttn/OBFD benchmark runner
+│   └── run_protocol_packing_vs_padding.py # 3-seed GPU training study across all 7 protocol suites
 ├── docs/
 │   ├── ARCHITECTURE_AND_HISTORY.md
 │   ├── DESIGN.md
@@ -86,6 +88,7 @@ labfill/
     python scripts/fetch_open_corpora.py                         # fetches 5 public corpora into gitignored data/
     python benchmarks/run_all.py --fresh --threads 1 --tag main_v2
     python benchmarks/run_all.py --device cuda --fresh           # reproduce single-A100/H100 GPU suite
+    python benchmarks/run_protocol_packing_vs_padding.py --device cuda --fresh  # 6-arm x 7-suite GPU training study
 
 ## Measured Results (CPU & Single-A100 GPU)
 
@@ -177,6 +180,37 @@ Measured via `python scripts/fetch_open_corpora.py` (`benchmarks/results/open_co
 | `bioplanner` | 80 | 450 / 1002 / 1257 | 2.80x | 2048 | 53.6% | 77.5% | 19 (97.2%) | 19 (97.2%) | 8,236.6 |
 | `smolinstruct` | 200 | 90 / 185 / 361 | 3.99x | 512 | 47.3% | 89.4% | 40 (96.4%) | 39 (98.8%) | 80,516.4 |
 | `ord` | 160 | 746 / 944 / 1085 | 1.45x | 2048 | 78.0% | 96.1% | 68 (86.8%) | 65 (90.8%) | 19,173.4 |
+
+### All-Protocols Naive Padding vs Protocol-Boundary Sequence Packing (6 Arms x 7 Suites, 3 Seeds, GPU)
+
+Measured via `python benchmarks/run_protocol_packing_vs_padding.py --device cuda --fresh` (`benchmarks/results/protocol_packing_vs_padding_gpu.{json,md}` on UCLA Hoffman2 `g10`: **NVIDIA GeForce RTX 2080 Ti**, CC `7.5`, `10,821 MB` VRAM, Driver `595.58.03`, `53.80 TFLOPS` FP16 Tensor Core peak, Python `3.11.18`, **PyTorch `2.11.0+cu128`**, **CUDA `12.8`**). Trains an identical-initialization 4-layer `d_model=256` (`n_heads=4`, `d_ff=1024`, `vocab_size=1024`, `pack_seq_len=1024`, frozen sinusoidal positional encodings) causal `DualHeadProtocolTransformer` (weight-tied next-token LM + 8-class `STEP_SEP_ID` step-corruption auxiliary head) for **`20` epochs x `3` seeds (`0..2`)** across **all 7 protocol suites** (`wlp`, `opentrons_shared_data`, `bioplanner`, `ord`, `smolinstruct`, `synthetic_error_twins`, and pooled `all_open_protocols_mix` with `18.62x` length skew `31..6,909` tokens) using canonical-fingerprint deduplicated `70/15/15` `train/val/test` splits (`zero_train_val_test_overlap = True`, matched real tokens and matched optimizer updates per epoch):
+
+| Batching / Packing Arm | Pad Waste % | Real `tok/s` | Speedup | Iso-Epoch PPL | Iso-Epoch Acc | Iso-Epoch Step F1 | Iso-Time PPL | Iso-Time Acc | Iso-Time Step F1 | Mix Short NLL (`<=256`) | Mix Long NLL (`>256`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `naive_global_pad` | 52.8% | 227,269.8 | 1.00x | 34.59 | 54.6% | 0.358 | 39.60 | 48.5% | 0.223 | 1.8505 | 2.1131 |
+| `naive_dynamic_pad` | 40.7% | 245,841.7 | 1.16x | 35.00 | 54.2% | 0.356 | 39.64 | 48.9% | 0.249 | 1.8289 | 2.1127 |
+| `length_bucketed_pad` | 2.3% | 278,609.0 | 1.30x | 41.46 | 44.5% | 0.212 | 45.46 | 40.4% | 0.142 | 2.1300 | 3.0496 |
+| `naive_concat_unmasked` | 0.7% | 417,765.9 | 2.39x | 41.39 | 45.3% | 0.196 | 39.17 | 47.5% | 0.226 | 1.9273 | 2.1444 |
+| `protocol_pack_tok_norm` | 2.6% | 365,056.1 | 2.11x | 35.54 | 54.2% | 0.325 | 35.11 | 54.7% | 0.343 | 1.8595 | 2.1240 |
+| `protocol_pack_seq_norm` | 2.6% | 335,176.7 | 1.94x | 36.44 | 52.3% | 0.326 | 36.44 | 52.3% | 0.326 | 1.8418 | 2.3441 |
+
+#### Per-Suite 3-Seed Highlights (`mean +- std` over seeds `0..2`, `pack_seq_len=1024`)
+
+| Suite (`train/val/test` docs, skew) | Global Pad Waste -> OBFD Waste | Global Pad -> `protocol_pack_tok_norm` (`tok/s`, speedup) | `naive_concat_unmasked` vs `protocol_pack_tok_norm` (Iso-Epoch PPL / Acc / F1) | Iso-Time `naive_global_pad` vs `protocol_pack_tok_norm` (PPL / Step F1) |
+|---|---|---|---|---|
+| **wlp** (`56/12/12`, `3.99x`) | `61.5% -> 0.9%` | `173,200.7 -> 359,675.3` (`2.08x`, `15.94%` MFU) | `121.40 / 15.8% / 0.006` vs `107.79 / 17.5% / 0.063` (`seq_norm`: `106.56 +- 0.83`) | `119.04 / 0.028` (`ep=10.7`) vs `106.10 / 0.064` (`ep=22.1`) |
+| **opentrons_shared_data** (`9/2/2`, `5.99x`) | `19.1% -> 6.7%` | `354,236.5 -> 340,703.2` (`0.96x`, `16.49%` MFU) | `2.53 / 70.8% / 0.256` vs `1.41 / 88.0% / 0.202` (`+17.2%` next-tok acc) | `1.38 / 0.132` (`ep=22.8`) vs `1.36 / 0.204` (`ep=21.9`) |
+| **bioplanner** (`56/12/12`, `2.77x`) | `47.2% -> 2.6%` | `274,955.4 -> 360,272.1` (`1.31x`, `16.51%` MFU) | `136.28 / 11.9% / 0.001` vs `121.31 / 14.3% / 0.026` | `124.78 / 0.012` (`ep=16.8`) vs `120.43 / 0.028` (`ep=21.9`) |
+| **ord** (`112/24/24`, `1.42x`) | `30.1% -> 3.5%` | `331,079.5 -> 355,263.8` (`1.07x`, `17.22%` MFU) | `5.53 / 55.1% / 0.064` vs `3.12 / 72.2% / 0.255` (`+17.1%` acc, `4.0x` F1) | `3.16 / 0.293` (`ep=20.4`) vs `3.13 / 0.274` (`ep=21.9`) |
+| **smolinstruct** (`140/30/30`, `3.74x`) | `87.7% -> 1.9%` | `68,542.9 -> 353,504.0` (`5.16x`, `14.07%` MFU) | `15.74 / 25.0% / 0.034` vs `7.30 / 41.6% / 0.345` (`seq_norm`: `6.86 / 42.5% / 0.572`) | `19.66 / 0.085` (`ep=4.3`) vs `6.95 / 0.437` (`seq_norm`: `6.86 / 0.572`) |
+| **synthetic_error_twins** (`168/36/36`, `9.97x`) | `72.8% -> 1.6%` | `146,160.6 -> 356,686.4` (`2.44x`, `15.69%` MFU) | `1.77 / 78.3% / 0.434` vs `1.54 / 83.8% / 0.743` (`+30.9` F1 pts) | `1.86 / 0.451` (`ep=9.0`) vs `1.50 / 0.752` (`ep=22.0`) |
+| **all_open_protocols_mix** (`373/80/80`, `18.62x`) | `51.2% -> 1.0%` | `242,713.0 -> 429,287.8` (`1.77x`, `20.13%` MFU) | `6.47 / 60.5% / 0.576` vs `6.33 / 61.6% / 0.641` (`bucketed`: `17.53 / 33.7% / 0.270`) | `7.34 / 0.559` (`ep=11.8`) vs `6.31 / 0.644` (`ep=21.0`) |
+
+Key training-performance findings across the 126 GPU runs:
+- **Protocol-boundary packing (`protocol_pack_tok_norm` & `protocol_pack_seq_norm`) beats every padded and unmasked baseline under Iso-Time GPU budgets.** At matched GPU wall-clock seconds, `protocol_pack_tok_norm` achieves the best macro Test Perplexity (`35.11` vs `39.60` `naive_global_pad` and `39.64` `naive_dynamic_pad`), best Next-Token Top-1 Accuracy (`54.7%` vs `48.5%`), and best 8-class Corrupted-Step Macro-F1 (`0.343` vs `0.223`, a `+53.8%` relative gain), cutting padding waste from `52.8%` to `2.6%` (`2.11x` macro speedup; `5.16x` on short `smolinstruct`).
+- **Omitting protocol-boundary masks and `position_ids` resets (`naive_concat_unmasked`) degrades held-out generalization across all 7 suites.** Despite raw throughput (`417,765.9 tok/s`), cross-protocol causal attention leakage and unreset positions worsen Iso-Epoch Test PPL on every suite (`35.54 -> 41.39` macro; `3.12 -> 5.53` on `ord`, `7.30 -> 15.74` on `smolinstruct`, `1.41 -> 2.53` on `opentrons_shared_data`), cut next-token accuracy by `-8.9` percentage points (`54.2% -> 45.3%`), and collapse step-corruption Macro-F1 (`0.325 -> 0.196`).
+- **Length-bucketed padding (`length_bucketed_pad`) suffers domain-segregation collapse on heterogeneous multi-corpus mixtures.** On `all_open_protocols_mix` (`31..6,909` tokens, `18.62x` skew), sorting strictly by length segregates short chemistry procedures (`SMolInstruct`) from long liquid-handling/wet-lab protocols (`Opentrons/ORD/WLP`) into homogeneous batches, degrading Test PPL from `6.33` (`protocol_pack_tok_norm`) to `17.53` (`acc` `61.6% -> 33.7%`, `Step F1` `0.641 -> 0.270`).
+- **Per-protocol equal-weight normalization (`protocol_pack_seq_norm`) protects short protocols from long-protocol gradient dominance.** On `all_open_protocols_mix`, where short `<=256`-token procedures represent `37.5%` of documents but `<5%` of tokens, `protocol_pack_seq_norm` improves **Short-Protocol Stratified Test NLL** (`1.8418 +- 0.0200` vs `1.8595 +- 0.0073` `protocol_pack_tok_norm` and `1.8505` `naive_global_pad`) while trading off `Long-Protocol Test NLL` (`2.1240 -> 2.3441`), and improves both Test PPL (`6.86 +- 0.23` vs `7.30 +- 0.82`) and Step Macro-F1 (`0.572 +- 0.070` vs `0.345 +- 0.119`) on `smolinstruct`.
 
 ### Findings Supported Strictly by Non-Overlapping 5-Seed Intervals
 
