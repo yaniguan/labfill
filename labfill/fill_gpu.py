@@ -15,12 +15,12 @@ Addresses common causes of low single-GPU throughput on science/protocol tasks:
 from __future__ import annotations
 
 import hashlib
-import heapq
 import statistics
 import time
 import warnings
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 
 import numpy as np
 import torch
@@ -29,6 +29,14 @@ import torch.nn.functional as F
 from torch import Tensor
 from torch.utils.data import DataLoader, Dataset
 
+from labfill.fast_packer import (
+    CSRPackWorkspace,
+    FastPackedCSR,
+    build_csr_cu_seqlens_and_position_ids,
+    pack_bfd_segment_tree,
+    pack_ff_segment_tree,
+    pack_ffd_segment_tree,
+)
 from labfill.protocol import default_device
 
 try:
@@ -205,7 +213,7 @@ class PreparedBatch:
 
 
 def build_cu_seqlens(
-    seq_id_or_lens: Tensor | list[int] | tuple[int, ...],
+    seq_id_or_lens: Tensor | np.ndarray | list[int] | tuple[int, ...],
     *,
     device: torch.device | str | None = None,
     dtype: torch.dtype | None = None,
@@ -214,30 +222,34 @@ def build_cu_seqlens(
     """Build `(N_seq + 1,)` cumulative sequence offsets and `max_seqlen` in O(B * S) without dense masks.
 
     Accepts either:
-      - `list[int]` / `tuple[int, ...]` of positive sequence lengths (or 1D Tensor with `is_lengths=True`), or
+      - `list[int]` / `tuple[int, ...]` / `np.ndarray` of positive sequence lengths (or 1D Tensor with `is_lengths=True`), or
       - a `(B, S)` or `(S,)` `seq_id` tensor where contiguous runs of identical `seq_id > 0` within each row
         denote packed sequences (`0` = pad).
     """
-    if isinstance(seq_id_or_lens, (list, tuple)) or is_lengths:
-        lens = (
-            [int(x) for x in seq_id_or_lens.tolist()]
-            if isinstance(seq_id_or_lens, Tensor)
-            else [int(x) for x in seq_id_or_lens]
-        )
-        for idx, ln in enumerate(lens):
-            if ln <= 0:
-                raise ValueError(f"Sequence {idx} length must be >= 1, got {ln}")
+    if isinstance(seq_id_or_lens, (list, tuple, np.ndarray)) or is_lengths:
         dev = torch.device(device) if device is not None else torch.device("cpu")
         out_dtype = dtype if dtype is not None else (torch.int32 if dev.type == "cuda" else torch.int64)
-        offsets = [0]
-        acc = 0
-        max_s = 0
-        for ln in lens:
-            acc += ln
-            offsets.append(acc)
-            if ln > max_s:
-                max_s = ln
-        return torch.tensor(offsets, dtype=out_dtype, device=dev), max_s
+        lens_arr = (
+            seq_id_or_lens.detach().to("cpu", dtype=torch.int64).numpy()
+            if isinstance(seq_id_or_lens, Tensor)
+            else np.asarray(seq_id_or_lens, dtype=np.int64)
+        )
+        if lens_arr.ndim != 1:
+            raise ValueError(f"Sequence lengths must be 1D, got shape {lens_arr.shape}")
+        if lens_arr.size == 0:
+            return torch.zeros((1,), dtype=out_dtype, device=dev), 0
+        if int(lens_arr.min()) <= 0:
+            bad_i = int(np.flatnonzero(lens_arr <= 0)[0])
+            raise ValueError(f"Sequence {bad_i} length must be >= 1, got {int(lens_arr[bad_i])}")
+        if out_dtype == torch.int32 and int(lens_arr.sum()) < (1 << 31):
+            cu_i32, _, max_s = build_csr_cu_seqlens_and_position_ids(
+                lens_arr.astype(np.int32, copy=False), build_position_ids=False
+            )
+            return torch.from_numpy(cu_i32).to(device=dev, dtype=out_dtype), max_s
+        cu_i64 = np.empty(lens_arr.size + 1, dtype=np.int64)
+        cu_i64[0] = 0
+        np.cumsum(lens_arr, dtype=np.int64, out=cu_i64[1:])
+        return torch.from_numpy(cu_i64).to(device=dev, dtype=out_dtype), int(lens_arr.max())
 
     if not isinstance(seq_id_or_lens, Tensor):
         raise TypeError(f"Expected Tensor or sequence of ints, got {type(seq_id_or_lens).__name__}")
@@ -321,11 +333,12 @@ def collate_padded_pairs(
     position_ids = torch.zeros((b, max_s), dtype=torch.int64)
     labels = torch.full((b, max_s), IGNORE_LABEL, dtype=torch.int64)
     seq_id = torch.zeros((b, max_s), dtype=torch.int64)
+    arange_max = torch.arange(max_len, dtype=torch.int64)
 
     for i, (tok, lbl) in enumerate(pairs):
         n = lens[i]
         input_ids[i, :n] = tok
-        position_ids[i, :n] = torch.arange(n, dtype=torch.int64)
+        position_ids[i, :n] = arange_max[:n]
         labels[i, :n] = lbl
         seq_id[i, :n] = 1
 
@@ -398,36 +411,55 @@ def _normalize_pack_inputs(
     return normalized_items
 
 
-def _materialize_packed_bins(
-    bins_entries: list[list[tuple[Tensor, Tensor, float | None]]],
+def _materialize_packed_csr(
+    normalized_items: list[tuple[Tensor, Tensor, float | None]],
+    csr: FastPackedCSR,
     pack_len: int,
     rows_per_batch: int,
     attn_mode: str,
     has_curriculum_weights: bool,
 ) -> list[PreparedBatch]:
+    """Materialize ``PreparedBatch`` list directly from ``FastPackedCSR`` buffers without ``arange`` loops."""
+    if csr.num_bins == 0:
+        return []
+
     batches: list[PreparedBatch] = []
     is_varlen_pack = attn_mode in ("packed_varlen", "varlen")
+    indptr = csr.bin_indptr.tolist()
+    seq_order_list = csr.seq_order.tolist()
+    seq_lens_np = csr.seq_lengths
+    seq_lens_list = seq_lens_np.tolist()
+    arange_row = None if is_varlen_pack else torch.arange(pack_len, dtype=torch.int64)
 
-    for i in range(0, len(bins_entries), rows_per_batch):
-        bin_group = bins_entries[i : i + rows_per_batch]
-        flat_entries = [entry for b_list in bin_group for entry in b_list]
-        flat_lens = [int(t.numel()) for t, _, _ in flat_entries]
-        real_toks = sum(flat_lens)
+    for b0 in range(0, csr.num_bins, rows_per_batch):
+        b1 = min(b0 + rows_per_batch, csr.num_bins)
+        s0 = indptr[b0]
+        s1 = indptr[b1]
+        if s1 <= s0:
+            continue
+
+        group_lens_np = seq_lens_np[s0:s1]
+        flat_lens = seq_lens_list[s0:s1]
+        real_toks = int(csr.cu_seqlens[s1]) - int(csr.cu_seqlens[s0])
 
         if is_varlen_pack:
-            toks_1d = torch.cat([t for t, _, _ in flat_entries], dim=0)
-            lbls_1d = torch.cat([lbl for _, lbl, _ in flat_entries], dim=0)
-            pos_1d = torch.cat([torch.arange(ln, dtype=torch.int64) for ln in flat_lens], dim=0)
-            cu_seq, max_s = build_cu_seqlens(flat_lens)
+            toks_1d = torch.cat([normalized_items[seq_order_list[k]][0] for k in range(s0, s1)], dim=0)
+            lbls_1d = torch.cat([normalized_items[seq_order_list[k]][1] for k in range(s0, s1)], dim=0)
+            pos_slice = csr.position_ids[int(csr.cu_seqlens[s0]) : int(csr.cu_seqlens[s1])]
+            pos_1d = torch.from_numpy(pos_slice).to(dtype=torch.int64)
+            cu_slice = csr.cu_seqlens[s0 : s1 + 1] - csr.cu_seqlens[s0]
+            cu_seq = torch.from_numpy(cu_slice).to(dtype=torch.int64)
+            max_s = int(group_lens_np.max())
+
             tw_1d: Tensor | None = None
             if has_curriculum_weights:
-                tw_1d = torch.cat(
-                    [
-                        torch.full((int(t.numel()),), float(cw or 0.0), dtype=torch.bfloat16)
-                        for t, _, cw in flat_entries
-                    ],
-                    dim=0,
+                cw_vals = np.array(
+                    [float(normalized_items[seq_order_list[k]][2] or 0.0) for k in range(s0, s1)],
+                    dtype=np.float32,
                 )
+                tw_rep = np.repeat(cw_vals, group_lens_np)
+                tw_1d = torch.from_numpy(tw_rep).to(dtype=torch.bfloat16)
+
             batches.append(
                 PreparedBatch(
                     mode=attn_mode,
@@ -444,6 +476,94 @@ def _materialize_packed_bins(
                 )
             )
         else:
+            assert arange_row is not None
+            num_rows = b1 - b0
+            chunk_tok = torch.full((num_rows, pack_len), PAD_TOKEN_ID, dtype=torch.int64)
+            chunk_pos = torch.zeros((num_rows, pack_len), dtype=torch.int64)
+            chunk_lbl = torch.full((num_rows, pack_len), IGNORE_LABEL, dtype=torch.int64)
+            chunk_sid = torch.zeros((num_rows, pack_len), dtype=torch.int64)
+            chunk_tw = (
+                torch.zeros((num_rows, pack_len), dtype=torch.bfloat16)
+                if has_curriculum_weights
+                else None
+            )
+            offsets_list = csr.seq_offsets.tolist()
+            for r_idx, b_idx in enumerate(range(b0, b1)):
+                rs0 = indptr[b_idx]
+                rs1 = indptr[b_idx + 1]
+                for sid_idx, k in enumerate(range(rs0, rs1), start=1):
+                    tok, lbl, cw = normalized_items[seq_order_list[k]]
+                    cursor = offsets_list[k]
+                    n = seq_lens_list[k]
+                    end = cursor + n
+                    chunk_tok[r_idx, cursor:end] = tok
+                    chunk_pos[r_idx, cursor:end] = arange_row[:n]
+                    chunk_lbl[r_idx, cursor:end] = lbl
+                    chunk_sid[r_idx, cursor:end] = sid_idx
+                    if chunk_tw is not None:
+                        chunk_tw[r_idx, cursor:end] = float(cw or 0.0)
+
+            batches.append(
+                PreparedBatch(
+                    mode=attn_mode,
+                    input_ids=chunk_tok,
+                    position_ids=chunk_pos,
+                    labels=chunk_lbl,
+                    seq_id=chunk_sid,
+                    max_seqlen=int(group_lens_np.max()),
+                    token_weights=chunk_tw,
+                    seq_lens=flat_lens,
+                    real_tokens=real_toks,
+                    total_tokens=int(chunk_tok.numel()),
+                )
+            )
+    return batches
+
+
+def _materialize_packed_bins(
+    bins_entries: list[list[tuple[Tensor, Tensor, float | None]]],
+    pack_len: int,
+    rows_per_batch: int,
+    attn_mode: str,
+    has_curriculum_weights: bool,
+) -> list[PreparedBatch]:
+    batches: list[PreparedBatch] = []
+    is_varlen_pack = attn_mode in ("packed_varlen", "varlen")
+    arange_row = None if is_varlen_pack else torch.arange(pack_len, dtype=torch.int64)
+
+    for i in range(0, len(bins_entries), rows_per_batch):
+        bin_group = bins_entries[i : i + rows_per_batch]
+        flat_entries = [entry for b_list in bin_group for entry in b_list]
+        flat_lens = [int(t.numel()) for t, _, _ in flat_entries]
+        real_toks = sum(flat_lens)
+
+        if is_varlen_pack:
+            toks_1d = torch.cat([t for t, _, _ in flat_entries], dim=0)
+            lbls_1d = torch.cat([lbl for _, lbl, _ in flat_entries], dim=0)
+            cu_i32, pos_i32, max_s = build_csr_cu_seqlens_and_position_ids(flat_lens)
+            pos_1d = torch.from_numpy(pos_i32).to(dtype=torch.int64)
+            cu_seq = torch.from_numpy(cu_i32).to(dtype=torch.int64)
+            tw_1d: Tensor | None = None
+            if has_curriculum_weights:
+                cw_vals = np.array([float(cw or 0.0) for _, _, cw in flat_entries], dtype=np.float32)
+                tw_1d = torch.from_numpy(np.repeat(cw_vals, flat_lens)).to(dtype=torch.bfloat16)
+            batches.append(
+                PreparedBatch(
+                    mode=attn_mode,
+                    input_ids=toks_1d,
+                    position_ids=pos_1d,
+                    labels=lbls_1d,
+                    seq_id=None,
+                    cu_seqlens=cu_seq,
+                    max_seqlen=max_s,
+                    token_weights=tw_1d,
+                    seq_lens=flat_lens,
+                    real_tokens=real_toks,
+                    total_tokens=real_toks,
+                )
+            )
+        else:
+            assert arange_row is not None
             num_rows = len(bin_group)
             chunk_tok = torch.full((num_rows, pack_len), PAD_TOKEN_ID, dtype=torch.int64)
             chunk_pos = torch.zeros((num_rows, pack_len), dtype=torch.int64)
@@ -459,7 +579,7 @@ def _materialize_packed_bins(
                 for sid_idx, (tok, lbl, cw) in enumerate(b_list, start=1):
                     n = int(tok.numel())
                     chunk_tok[r_idx, cursor : cursor + n] = tok
-                    chunk_pos[r_idx, cursor : cursor + n] = torch.arange(n, dtype=torch.int64)
+                    chunk_pos[r_idx, cursor : cursor + n] = arange_row[:n]
                     chunk_lbl[r_idx, cursor : cursor + n] = lbl
                     chunk_sid[r_idx, cursor : cursor + n] = sid_idx
                     if chunk_tw is not None:
@@ -489,94 +609,18 @@ def pack_lengths_obfd(
     *,
     ordered_indices: Sequence[int] | None = None,
 ) -> list[list[tuple[int, int, int]]]:
-    """Ding et al. (2024) `O(N log N)` Segment-Tree Best-Fit-Decreasing (`OBFD`) bin assignment.
+    """Ding et al. (2024) `O(N log B)` Segment-Tree Best-Fit-Decreasing (`OBFD`) bin assignment.
 
-    Maintains an iterative power-of-2 max-capacity segment tree over remaining capacities `1..bin_cap`
-    with per-capacity min-heaps on bin creation index, returning exact BFD bin placements
-    `[[(orig_idx, offset, length), ...], ...]` in `O(N log L + N log B)` time (zero `O(N^2)` bin scan).
+    Delegates to `pack_bfd_segment_tree` in `labfill.fast_packer` and returns exact BFD bin placements
+    `[[(orig_idx, offset, length), ...], ...]` in `O(N log B)` time (zero `O(N * B)` bin scan).
     """
-    if bin_cap < 1:
-        raise ValueError(f"bin_cap must be >= 1, got {bin_cap}")
-    if not lengths:
-        return []
-
-    int_lens: list[int] = []
-    for i, raw_l in enumerate(lengths):
-        ln = int(raw_l)
-        if ln <= 0 or ln > bin_cap:
-            raise ValueError(f"Sequence {i} length {ln} outside [1, {bin_cap}]")
-        int_lens.append(ln)
-
-    if ordered_indices is not None:
-        order = [int(idx) for idx in ordered_indices]
-    else:
-        # O(N + bin_cap) stable counting sort in decreasing length order
-        by_len: list[list[int]] = [[] for _ in range(bin_cap + 1)]
-        for idx, ln in enumerate(int_lens):
-            by_len[ln].append(idx)
-        order = [idx for ln in range(bin_cap, 0, -1) for idx in by_len[ln]]
-
-    size = 1
-    while size <= bin_cap:
-        size <<= 1
-    tree = [0] * (2 * size)
-    bins_by_rem: list[list[int]] = [[] for _ in range(bin_cap + 1)]
-    bins_used: list[int] = []
-    bins_slices: list[list[tuple[int, int, int]]] = []
-
-    def _set_leaf(cap: int, active: bool) -> None:
-        pos = size + cap
-        tree[pos] = cap if active else 0
-        pos >>= 1
-        while pos >= 1:
-            left_v = tree[pos << 1]
-            right_v = tree[(pos << 1) | 1]
-            new_v = left_v if left_v >= right_v else right_v
-            if tree[pos] == new_v:
-                break
-            tree[pos] = new_v
-            pos >>= 1
-
-    for orig_idx in order:
-        ln = int_lens[orig_idx]
-        if tree[1] < ln:
-            b_idx = len(bins_used)
-            bins_used.append(ln)
-            bins_slices.append([(orig_idx, 0, ln)])
-            rem_after = bin_cap - ln
-            if rem_after > 0:
-                heap = bins_by_rem[rem_after]
-                was_empty = not heap
-                heapq.heappush(heap, b_idx)
-                if was_empty:
-                    _set_leaf(rem_after, True)
-        else:
-            # Walk down segment tree in exact log2(size) steps to minimum active capacity >= ln
-            node = 1
-            while node < size:
-                left = node << 1
-                if tree[left] >= ln:
-                    node = left
-                else:
-                    node = left | 1
-            best_rem = node - size
-            heap = bins_by_rem[best_rem]
-            b_idx = heapq.heappop(heap)
-            if not heap:
-                _set_leaf(best_rem, False)
-
-            offset = bins_used[b_idx]
-            bins_slices[b_idx].append((orig_idx, offset, ln))
-            bins_used[b_idx] = offset + ln
-            rem_after = best_rem - ln
-            if rem_after > 0:
-                heap_after = bins_by_rem[rem_after]
-                was_empty = not heap_after
-                heapq.heappush(heap_after, b_idx)
-                if was_empty:
-                    _set_leaf(rem_after, True)
-
-    return bins_slices
+    csr = pack_bfd_segment_tree(
+        lengths,
+        bin_cap=bin_cap,
+        ordered_indices=ordered_indices,
+        build_position_ids=False,
+    )
+    return csr.to_bins_slices()
 
 
 def pack_sequence_pairs(
@@ -587,8 +631,9 @@ def pack_sequence_pairs(
     truncate: bool = False,
     overflow_policy: str = "raise",
     curriculum_weights: list[float] | tuple[float, ...] | None = None,
+    workspace: CSRPackWorkspace | None = None,
 ) -> list[PreparedBatch]:
-    """First-fit / greedy bin-pack sequences into fixed-capacity bins of `pack_len`.
+    """First-fit bin-pack sequences into fixed-capacity bins of `pack_len` via an `O(N log B)` segment tree.
 
     Resets `position_ids` to `0..len-1` per packed sequence. When `attn_mode == 'packed_varlen'`,
     emits unpadded 1D `(T_real,)` tensors with cumulative `cu_seqlens` and `max_seqlen <= pack_len`
@@ -604,26 +649,24 @@ def pack_sequence_pairs(
         overflow_policy=overflow_policy,
         curriculum_weights=curriculum_weights,
     )
+    if not normalized_items:
+        return []
 
-    bins_used: list[int] = []
-    bins_entries: list[list[tuple[Tensor, Tensor, float | None]]] = []
-
-    for tok, lbl, cw in normalized_items:
-        n = int(tok.numel())
-        placed = -1
-        for b_idx, used in enumerate(bins_used):
-            if used + n <= pack_len:
-                placed = b_idx
-                break
-        if placed < 0:
-            placed = len(bins_used)
-            bins_used.append(0)
-            bins_entries.append([])
-        bins_entries[placed].append((tok, lbl, cw))
-        bins_used[placed] += n
-
-    return _materialize_packed_bins(
-        bins_entries=bins_entries,
+    is_varlen = attn_mode in ("packed_varlen", "varlen")
+    item_lens = np.fromiter(
+        (int(tok.numel()) for tok, _, _ in normalized_items),
+        dtype=np.int32,
+        count=len(normalized_items),
+    )
+    csr = pack_ff_segment_tree(
+        item_lens,
+        bin_cap=pack_len,
+        build_position_ids=is_varlen,
+        workspace=workspace,
+    )
+    return _materialize_packed_csr(
+        normalized_items=normalized_items,
+        csr=csr,
         pack_len=pack_len,
         rows_per_batch=rows_per_batch,
         attn_mode=attn_mode,
@@ -639,8 +682,9 @@ def pack_sequences_obfd(
     truncate: bool = False,
     overflow_policy: str = "raise",
     curriculum_weights: list[float] | tuple[float, ...] | None = None,
+    workspace: CSRPackWorkspace | None = None,
 ) -> list[PreparedBatch]:
-    """Pack sequences using Ding et al. (2024) `O(N log N)` Segment-Tree Best-Fit-Decreasing (`OBFD`).
+    """Pack sequences using `O(N log B)` Segment-Tree Best-Fit-Decreasing (`pack_bfd_segment_tree`).
 
     Minimizes wasted bin capacity and total packed bins without truncations (when `pack_len >= max_len`
     or `overflow_policy='chunk'`) while resetting `position_ids` and isolating `seq_id` / `cu_seqlens`.
@@ -657,14 +701,66 @@ def pack_sequences_obfd(
     if not normalized_items:
         return []
 
-    item_lens = [int(tok.numel()) for tok, _, _ in normalized_items]
-    bin_assignments = pack_lengths_obfd(item_lens, bin_cap=pack_len)
-    bins_entries: list[list[tuple[Tensor, Tensor, float | None]]] = [
-        [normalized_items[orig_idx] for orig_idx, _off, _ln in b_slices]
-        for b_slices in bin_assignments
-    ]
-    return _materialize_packed_bins(
-        bins_entries=bins_entries,
+    is_varlen = attn_mode in ("packed_varlen", "varlen")
+    item_lens = np.fromiter(
+        (int(tok.numel()) for tok, _, _ in normalized_items),
+        dtype=np.int32,
+        count=len(normalized_items),
+    )
+    csr = pack_bfd_segment_tree(
+        item_lens,
+        bin_cap=pack_len,
+        build_position_ids=is_varlen,
+        workspace=workspace,
+    )
+    return _materialize_packed_csr(
+        normalized_items=normalized_items,
+        csr=csr,
+        pack_len=pack_len,
+        rows_per_batch=rows_per_batch,
+        attn_mode=attn_mode,
+        has_curriculum_weights=(curriculum_weights is not None),
+    )
+
+
+def pack_sequences_ffd(
+    pairs: list[tuple[Tensor, Tensor]],
+    pack_len: int = 512,
+    rows_per_batch: int = 4,
+    attn_mode: str = "dense",
+    truncate: bool = False,
+    overflow_policy: str = "raise",
+    curriculum_weights: list[float] | tuple[float, ...] | None = None,
+    workspace: CSRPackWorkspace | None = None,
+) -> list[PreparedBatch]:
+    """Pack sequences using `O(N log B)` Segment-Tree First-Fit-Decreasing (`pack_ffd_segment_tree`)."""
+    normalized_items = _normalize_pack_inputs(
+        pairs=pairs,
+        pack_len=pack_len,
+        rows_per_batch=rows_per_batch,
+        attn_mode=attn_mode,
+        truncate=truncate,
+        overflow_policy=overflow_policy,
+        curriculum_weights=curriculum_weights,
+    )
+    if not normalized_items:
+        return []
+
+    is_varlen = attn_mode in ("packed_varlen", "varlen")
+    item_lens = np.fromiter(
+        (int(tok.numel()) for tok, _, _ in normalized_items),
+        dtype=np.int32,
+        count=len(normalized_items),
+    )
+    csr = pack_ffd_segment_tree(
+        item_lens,
+        bin_cap=pack_len,
+        build_position_ids=is_varlen,
+        workspace=workspace,
+    )
+    return _materialize_packed_csr(
+        normalized_items=normalized_items,
+        csr=csr,
         pack_len=pack_len,
         rows_per_batch=rows_per_batch,
         attn_mode=attn_mode,
@@ -712,8 +808,9 @@ def collate_varlen_pairs(
         lens.append(n)
     toks = torch.cat([t for t, _ in pairs], dim=0)
     lbls = torch.cat([lbl for _, lbl in pairs], dim=0)
-    pos = torch.cat([torch.arange(n, dtype=torch.int64) for n in lens], dim=0)
-    offsets, max_s = build_cu_seqlens(lens)
+    cu_i32, pos_i32, max_s = build_csr_cu_seqlens_and_position_ids(lens)
+    pos = torch.from_numpy(pos_i32).to(dtype=torch.int64)
+    offsets = torch.from_numpy(cu_i32).to(dtype=torch.int64)
     total = int(toks.numel())
     return PreparedBatch(
         mode="varlen",
@@ -726,6 +823,273 @@ def collate_varlen_pairs(
         real_tokens=total,
         total_tokens=total,
     )
+
+
+class _PinnedHostSlot:
+    """Reusable page-locked (pinned) host staging slot with CUDA H2D completion event."""
+
+    def __init__(self, slot_index: int, is_cuda_async: bool, device: torch.device) -> None:
+        self.slot_index = slot_index
+        self.is_cuda_async = is_cuda_async
+        self.buffers: dict[tuple[str, torch.dtype], Tensor] = {}
+        self.h2d_done_event: Any = torch.cuda.Event() if is_cuda_async else None
+        self.in_use: bool = False
+        self._device = device
+
+    def wait_until_free(self) -> None:
+        if self.in_use and self.h2d_done_event is not None:
+            self.h2d_done_event.synchronize()
+            self.in_use = False
+
+    def stage_tensor(self, key: str, src: Tensor, target_dtype: torch.dtype | None = None) -> tuple[Tensor, bool]:
+        """Stage CPU tensor ``src`` into a reusable pinned buffer; returns ``(pinned_view, reused)``."""
+        dt = target_dtype if target_dtype is not None else src.dtype
+        src_cpu = src.detach()
+        if src_cpu.device.type != "cpu":
+            src_cpu = src_cpu.to("cpu", dtype=dt)
+        elif src_cpu.dtype != dt:
+            src_cpu = src_cpu.to(dtype=dt)
+
+        if src_cpu.is_pinned() and src_cpu.is_contiguous():
+            return src_cpu, False
+
+        numel = int(src_cpu.numel())
+        buf_key = (key, dt)
+        existing = self.buffers.get(buf_key)
+        reused = existing is not None and int(existing.numel()) >= numel
+        if not reused:
+            alloc_n = max(numel, 64 if existing is None else int(existing.numel()) * 2)
+            buf = torch.empty((alloc_n,), dtype=dt, pin_memory=self.is_cuda_async)
+            self.buffers[buf_key] = buf
+        else:
+            assert existing is not None
+            buf = existing
+
+        view = buf[:numel].view(src_cpu.shape)
+        view.copy_(src_cpu, non_blocking=False)
+        return view, reused
+
+
+class AsyncPinnedPackPrefetcher:
+    """Double-buffered pinned-memory asynchronous CUDA H2D prefetcher for packed protocol batches.
+
+    Overlaps ``CPU -> GPU`` ``non_blocking=True`` host-to-device DMA transfers on a dedicated
+    ``torch.cuda.Stream`` with model forward/backward compute on the caller's stream using a ring
+    of ``num_buffers`` reusable page-locked host staging slots and device-side ``torch.cuda.Event``
+    fences. Falls back cleanly on CPU hosts (or when ``device='cpu'``) with zero pipeline stalls.
+    """
+
+    def __init__(
+        self,
+        loader: Iterable[Any],
+        device: str | torch.device | None = None,
+        *,
+        num_buffers: int = 2,
+        pin_memory: bool = True,
+        copy_stream: Any = None,
+    ) -> None:
+        if num_buffers < 2:
+            raise ValueError(f"num_buffers must be >= 2 for double-buffering, got {num_buffers}")
+        self.loader = loader
+        self.device = default_device(device)
+        self.num_buffers = int(num_buffers)
+        self.pin_memory = bool(pin_memory)
+        self.is_cuda_async = bool(self.device.type == "cuda" and torch.cuda.is_available())
+        self.copy_stream: Any = (
+            copy_stream
+            if copy_stream is not None
+            else (torch.cuda.Stream(device=self.device) if self.is_cuda_async else None)
+        )
+        self._slots = [
+            _PinnedHostSlot(idx, is_cuda_async=(self.is_cuda_async and self.pin_memory), device=self.device)
+            for idx in range(self.num_buffers)
+        ]
+        self._iter: Iterator[Any] | None = None
+        self._queue: deque[tuple[Any, Any, int]] = deque()
+        self._exhausted = False
+        self._slot_cursor = 0
+
+        self.batches_prefetched: int = 0
+        self.batches_yielded: int = 0
+        self.h2d_bytes_transferred: int = 0
+        self.pinned_slot_reuses: int = 0
+        self.slot_history: list[int] = []
+
+    def _transfer_tensor(self, slot: _PinnedHostSlot, key: str, ten: Tensor, dtype: torch.dtype | None = None) -> Tensor:
+        if not self.is_cuda_async:
+            if self.device.type == "cpu":
+                return ten if (dtype is None or ten.dtype == dtype) else ten.to(dtype=dtype)
+            return ten.to(device=self.device, dtype=dtype or ten.dtype, non_blocking=False)
+
+        if ten.device == self.device:
+            return ten if (dtype is None or ten.dtype == dtype) else ten.to(dtype=dtype)
+
+        if self.pin_memory:
+            staged, reused = slot.stage_tensor(key, ten, target_dtype=dtype)
+            if reused:
+                self.pinned_slot_reuses += 1
+        else:
+            staged = ten if (dtype is None or ten.dtype == dtype) else ten.to(dtype=dtype)
+
+        self.h2d_bytes_transferred += int(staged.numel()) * int(staged.element_size())
+        return staged.to(device=self.device, non_blocking=True)
+
+    def _stage_and_copy_batch(self, slot: _PinnedHostSlot, item: Any) -> Any:
+        if isinstance(item, PreparedBatch):
+            cu_out: Tensor | None = None
+            if item.cu_seqlens is not None:
+                cu_dt = (
+                    torch.int32
+                    if (self.device.type == "cuda" or self.is_cuda_async)
+                    else item.cu_seqlens.dtype
+                )
+                cu_out = self._transfer_tensor(slot, "cu_seqlens", item.cu_seqlens, dtype=cu_dt)
+            cached_bm = item.block_mask
+            if cached_bm is not None:
+                bm_kv = getattr(cached_bm, "kv_num_blocks", None)
+                if bm_kv is not None and bm_kv.device != self.device:
+                    cached_bm = None
+            return PreparedBatch(
+                mode=item.mode,
+                input_ids=self._transfer_tensor(slot, "input_ids", item.input_ids),
+                position_ids=self._transfer_tensor(slot, "position_ids", item.position_ids),
+                labels=self._transfer_tensor(slot, "labels", item.labels),
+                seq_id=(
+                    self._transfer_tensor(slot, "seq_id", item.seq_id)
+                    if item.seq_id is not None
+                    else None
+                ),
+                cu_seqlens=cu_out,
+                max_seqlen=item.max_seqlen,
+                token_weights=(
+                    self._transfer_tensor(slot, "token_weights", item.token_weights)
+                    if item.token_weights is not None
+                    else None
+                ),
+                block_mask=cached_bm,
+                seq_lens=item.seq_lens,
+                real_tokens=item.real_tokens,
+                total_tokens=item.total_tokens,
+            )
+
+        if isinstance(item, Tensor):
+            return self._transfer_tensor(slot, "tensor", item)
+
+        if isinstance(item, dict):
+            return {
+                k: (self._transfer_tensor(slot, str(k), v) if isinstance(v, Tensor) else v)
+                for k, v in item.items()
+            }
+
+        if isinstance(item, tuple):
+            return tuple(
+                self._transfer_tensor(slot, f"tup_{idx}", v) if isinstance(v, Tensor) else v
+                for idx, v in enumerate(item)
+            )
+
+        if isinstance(item, list):
+            return [
+                self._transfer_tensor(slot, f"lst_{idx}", v) if isinstance(v, Tensor) else v
+                for idx, v in enumerate(item)
+            ]
+
+        if hasattr(item, "to") and callable(item.to):
+            return item.to(self.device, non_blocking=self.is_cuda_async)
+
+        return item
+
+    @staticmethod
+    def _record_stream_on_batch(batch: Any, stream: Any) -> None:
+        if stream is None:
+            return
+        if isinstance(batch, PreparedBatch):
+            for ten in (
+                batch.input_ids,
+                batch.position_ids,
+                batch.labels,
+                batch.seq_id,
+                batch.cu_seqlens,
+                batch.token_weights,
+            ):
+                if isinstance(ten, Tensor) and ten.device.type == "cuda":
+                    ten.record_stream(stream)
+        elif isinstance(batch, Tensor):
+            if batch.device.type == "cuda":
+                batch.record_stream(stream)
+        elif isinstance(batch, dict):
+            for v in batch.values():
+                if isinstance(v, Tensor) and v.device.type == "cuda":
+                    v.record_stream(stream)
+        elif isinstance(batch, (tuple, list)):
+            for v in batch:
+                if isinstance(v, Tensor) and v.device.type == "cuda":
+                    v.record_stream(stream)
+
+    def _preload_one(self) -> None:
+        if self._exhausted or self._iter is None:
+            return
+        try:
+            raw_item = next(self._iter)
+        except StopIteration:
+            self._exhausted = True
+            return
+
+        slot_idx = self._slot_cursor % self.num_buffers
+        self._slot_cursor += 1
+        slot = self._slots[slot_idx]
+        slot.wait_until_free()
+
+        if self.is_cuda_async and self.copy_stream is not None:
+            with torch.cuda.stream(self.copy_stream):
+                gpu_item = self._stage_and_copy_batch(slot, raw_item)
+                assert slot.h2d_done_event is not None
+                slot.h2d_done_event.record(self.copy_stream)
+                slot.in_use = True
+            self._queue.append((gpu_item, slot.h2d_done_event, slot_idx))
+        else:
+            cpu_item = self._stage_and_copy_batch(slot, raw_item)
+            self._queue.append((cpu_item, None, slot_idx))
+
+        self.batches_prefetched += 1
+        self.slot_history.append(slot_idx)
+
+    def __iter__(self) -> "AsyncPinnedPackPrefetcher":
+        self._iter = iter(self.loader)
+        self._queue.clear()
+        self._exhausted = False
+        self._slot_cursor = 0
+        self.batches_prefetched = 0
+        self.batches_yielded = 0
+        self.h2d_bytes_transferred = 0
+        self.pinned_slot_reuses = 0
+        self.slot_history.clear()
+
+        # Fill up to (num_buffers - 1) prefetched batches ahead so one slot stays free for swap
+        preload_depth = max(1, self.num_buffers - 1)
+        for _ in range(preload_depth):
+            self._preload_one()
+            if self._exhausted:
+                break
+        return self
+
+    def __next__(self) -> Any:
+        if not self._queue and not self._exhausted:
+            self._preload_one()
+        if not self._queue:
+            raise StopIteration
+
+        ready_batch, ready_event, _slot_idx = self._queue.popleft()
+        if self.is_cuda_async and ready_event is not None:
+            compute_stream = torch.cuda.current_stream(self.device)
+            compute_stream.wait_event(ready_event)
+            self._record_stream_on_batch(ready_batch, compute_stream)
+
+        # Immediately launch H2D DMA for the next batch into the alternate pinned slot
+        if len(self._queue) < max(1, self.num_buffers - 1) and not self._exhausted:
+            self._preload_one()
+
+        self.batches_yielded += 1
+        return ready_batch
 
 
 def build_batches_from_items(
@@ -767,6 +1131,11 @@ def build_batches_from_items(
             pairs, pack_len=pack_len, rows_per_batch=pack_rows_per_batch, attn_mode="dense"
         )
 
+    if strategy == "packed_ffd":
+        return pack_sequences_ffd(
+            pairs, pack_len=pack_len, rows_per_batch=pack_rows_per_batch, attn_mode="dense"
+        )
+
     if strategy == "packed_varlen":
         return pack_sequence_pairs(
             pairs, pack_len=pack_len, rows_per_batch=pack_rows_per_batch, attn_mode="packed_varlen"
@@ -774,6 +1143,11 @@ def build_batches_from_items(
 
     if strategy == "packed_obfd_varlen":
         return pack_sequences_obfd(
+            pairs, pack_len=pack_len, rows_per_batch=pack_rows_per_batch, attn_mode="packed_varlen"
+        )
+
+    if strategy == "packed_ffd_varlen":
+        return pack_sequences_ffd(
             pairs, pack_len=pack_len, rows_per_batch=pack_rows_per_batch, attn_mode="packed_varlen"
         )
 
@@ -1922,6 +2296,7 @@ def _execute_timed_batches(
     mfu_na_label: str = "N/A",
     loss_reduction: str = "sequence_mean",
     notes: str = "",
+    use_async_prefetcher: bool = False,
 ) -> AblationRow:
     opt = torch.optim.AdamW(base_model.parameters(), lr=3e-4)
 
@@ -1968,7 +2343,12 @@ def _execute_timed_batches(
     total_exec_flops = 0.0
     last_loss = 0.0
 
-    it: Iterator[PreparedBatch] = iter(batch_iter_fn())
+    raw_source = batch_iter_fn()
+    it: Iterator[PreparedBatch] = (
+        iter(AsyncPinnedPackPrefetcher(raw_source, device=device))
+        if use_async_prefetcher
+        else iter(raw_source)
+    )
     step_idx = 0
     while True:
         if max_steps is not None and step_idx >= max_steps:
@@ -1978,9 +2358,12 @@ def _execute_timed_batches(
             batch = next(it)
         except StopIteration:
             break
-        batch_d = batch.to(device, non_blocking=(device.type == "cuda"))
-        if device.type == "cuda":
-            torch.cuda.synchronize()
+        if use_async_prefetcher:
+            batch_d = batch
+        else:
+            batch_d = batch.to(device, non_blocking=(device.type == "cuda"))
+            if device.type == "cuda":
+                torch.cuda.synchronize()
         t1 = time.perf_counter()
 
         start_ev = torch.cuda.Event(enable_timing=True) if device.type == "cuda" else None
