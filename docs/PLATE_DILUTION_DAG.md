@@ -67,7 +67,7 @@ flowchart TD
 
 ## 2. LLM Non-Standard Shorthand Parser & CEGAR Repair (`LLMPlateDilutionCompiler`)
 
-`LLMPlateDilutionCompiler` combines a pluggable `LLMBackend` (`ShorthandPlateDilutionBackend` offline deterministic compiler, `HTTPJSONLLMBackend` using stdlib `urllib.request` for OpenAI, Gemini, and Anthropic JSON schemas, or `CallableLLMBackend` for custom test hooks) with a **Counterexample-Guided Abstraction Refinement (CEGAR)** loop (`compile_shorthand(text, max_repairs=3)`):
+`LLMPlateDilutionCompiler` combines a pluggable `LLMBackend` (`ShorthandPlateDilutionBackend` offline deterministic compiler, `HTTPJSONLLMBackend` using stdlib `urllib.request` for OpenAI, Gemini, and Anthropic JSON schemas, or `CallableLLMBackend` for custom test hooks) with a **Counterexample-Guided Abstraction Refinement (CEGAR)** loop (`compile_shorthand(text, max_repairs=3)`): HTTP LLM backends have no default model: pass `model=...` (or `--model`) or set the `LLM_MODEL` environment variable.
 
 - **Plate-map & dilution shorthand constructs**:
   - Rectangular and prose ranges: `"A1:A6"`, `"A1:H6"`, `"rows A-D columns 1-8"`, `"from A1 through A6"`.

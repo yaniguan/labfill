@@ -68,6 +68,17 @@ from labfill.protocol import (
     pick_pipette_for_vol,
 )
 
+
+def _resolve_llm_model(model: "str | None") -> str:
+    """Return the explicit model name, else ``$LLM_MODEL``; no vendor model is assumed."""
+    resolved = model or os.environ.get("LLM_MODEL")
+    if not resolved:
+        raise ValueError(
+            "No LLM model configured: pass model=... or set the LLM_MODEL environment variable."
+        )
+    return resolved
+
+
 PROTOCOL_DAG_SCHEMA_VERSION = "autolab-protocol-dag/v1"
 NL_PER_UL = 1_000
 NL_PER_TENTH_UL = 100
@@ -2996,17 +3007,17 @@ class HTTPJSONLLMBackend:
         self.timeout_s = float(timeout_s)
         if self.provider == "openai":
             self.api_key = api_key or os.environ.get("OPENAI_API_KEY", "")
-            self.model = model or "gpt-4o-mini"
+            self.model = _resolve_llm_model(model)
             self.endpoint = endpoint or "https://api.openai.com/v1/chat/completions"
         elif self.provider == "gemini":
             self.api_key = api_key or os.environ.get("GEMINI_API_KEY", "")
-            self.model = model or "gemini-2.5-flash"
+            self.model = _resolve_llm_model(model)
             self.endpoint = endpoint or (
                 f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
             )
         elif self.provider == "anthropic":
             self.api_key = api_key or os.environ.get("ANTHROPIC_API_KEY", "")
-            self.model = model or "claude-3-5-sonnet-latest"
+            self.model = _resolve_llm_model(model)
             self.endpoint = endpoint or "https://api.anthropic.com/v1/messages"
         else:
             raise ValueError(f"Unsupported LLM provider {provider!r}; expected 'openai', 'gemini', or 'anthropic'")
