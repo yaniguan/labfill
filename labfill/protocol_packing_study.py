@@ -75,6 +75,32 @@ STUDY_ARMS: tuple[str, ...] = (
     "protocol_pack_seq_norm",
 )
 
+# Length-power loss sweep (#47): `protocol_pack_alpha_<a>` weights each packed protocol's summed token
+# loss by `len ** (a - 1)` (`a=1` is tok_norm, `a=0` is seq_norm); `protocol_pack_const_norm` divides
+# the summed token loss by a fixed token budget (`pack_seq_len * target_rows_per_step`), Dr. GRPO style.
+LENGTH_POWER_ALPHAS: tuple[float, ...] = (0.0, 0.25, 0.5, 0.75, 1.0)
+LOSS_SWEEP_ARMS: tuple[str, ...] = tuple(
+    f"protocol_pack_alpha_{str(a).replace('.', 'p').rstrip('0').rstrip('p') or '0'}" for a in LENGTH_POWER_ALPHAS
+) + ("protocol_pack_const_norm",)
+ALL_STUDY_ARMS: tuple[str, ...] = STUDY_ARMS + LOSS_SWEEP_ARMS
+PACKED_ARMS: frozenset[str] = frozenset(("protocol_pack_tok_norm", "protocol_pack_seq_norm") + LOSS_SWEEP_ARMS)
+
+
+def arm_loss_config(arm: str, *, pack_seq_len: int, target_rows_per_step: int) -> tuple[str, float, float | None]:
+    """Return `(loss_reduction, length_alpha, fixed_denom)` for a study arm."""
+    if arm == "protocol_pack_seq_norm":
+        return "sequence_mean", 0.0, None
+    if arm == "protocol_pack_const_norm":
+        return "fixed_horizon", 1.0, float(pack_seq_len * max(1, target_rows_per_step))
+    if arm.startswith("protocol_pack_alpha_"):
+        if arm not in LOSS_SWEEP_ARMS:
+            raise ValueError(f"Unknown length-power arm {arm!r}; expected one of {LOSS_SWEEP_ARMS}")
+        return "length_power", LENGTH_POWER_ALPHAS[LOSS_SWEEP_ARMS.index(arm)], None
+    if arm not in STUDY_ARMS:
+        raise ValueError(f"Unknown study arm {arm!r}; expected one of {ALL_STUDY_ARMS}")
+    return "token_mean", 1.0, None
+
+
 STUDY_CORPORA: tuple[str, ...] = (
     "wlp",
     "opentrons_shared_data",
@@ -848,8 +874,8 @@ def build_arm_epoch_steps(
     epoch: int = 0,
 ) -> list[list[StudyPreparedBatch]]:
     """Build matched-step-count optimizer batches for one training epoch of `arm`."""
-    if arm not in STUDY_ARMS:
-        raise ValueError(f"Unknown study arm {arm!r}; expected one of {STUDY_ARMS}")
+    if arm not in ALL_STUDY_ARMS:
+        raise ValueError(f"Unknown study arm {arm!r}; expected one of {ALL_STUDY_ARMS}")
     if not items:
         raise ValueError("items must be non-empty")
 
@@ -872,7 +898,7 @@ def build_arm_epoch_steps(
         eff_rows = target_rows_per_step
     num_opt_steps = max(1, min(math.ceil(num_obfd_bins / eff_rows), n_items))
 
-    if arm in ("protocol_pack_tok_norm", "protocol_pack_seq_norm"):
+    if arm in PACKED_ARMS:
         bins_items = [[shuffled_for_obfd[orig_idx] for orig_idx, _off, _ln in b_sl] for b_sl in obfd_slices]
         bin_order = rng.permutation(len(bins_items)).tolist()
         ordered_bins = [bins_items[i] for i in bin_order]
@@ -1106,6 +1132,8 @@ def compute_dual_head_loss(
     loss_reduction: str = "token_mean",
     aux_err_weight: float = 1.0,
     err_class_weights: Tensor | None = None,
+    length_alpha: float = 1.0,
+    fixed_denom: float | None = None,
 ) -> tuple[Tensor, int, int]:
     """Compute combined causal LM + step-corruption loss under `token_mean` or per-protocol `sequence_mean`."""
     lm_active_cnt = int((batch.lm_labels != IGNORE_LABEL).sum().item())
@@ -1117,6 +1145,8 @@ def compute_dual_head_loss(
         loss_reduction=loss_reduction,
         seq_id=batch.seq_id,
         cu_seqlens=batch.cu_seqlens,
+        fixed_denom=fixed_denom,
+        length_alpha=length_alpha,
         ignore_index=IGNORE_LABEL,
     )
 
@@ -1149,6 +1179,18 @@ def compute_dual_head_loss(
             (raw_err_loss * tok_inv_len).sum() / k_seqs.clamp(min=1.0),
             err_f32.sum() * 0.0,
         )
+    elif loss_reduction == "length_power":
+        from labfill.fill_gpu import length_power_token_weights
+
+        w_err = length_power_token_weights(
+            batch.err_labels, active_err, length_alpha, seq_id=batch.seq_id, cu_seqlens=batch.cu_seqlens
+        )
+        denom = w_err.sum()
+        err_loss = torch.where(denom > 0, (raw_err_loss * w_err).sum() / denom.clamp(min=1e-12), err_f32.sum() * 0.0)
+    elif loss_reduction == "fixed_horizon":
+        if fixed_denom is None or fixed_denom <= 0:
+            raise ValueError("fixed_horizon needs fixed_denom > 0")
+        err_loss = (raw_err_loss * active_err_f).sum() / float(fixed_denom)
     else:
         raise ValueError(f"Unsupported loss_reduction={loss_reduction!r}")
 
@@ -1434,7 +1476,9 @@ def train_single_arm_seed(
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and needs_scaler))
     amp_enabled = device.type == "cuda" and amp_dtype is not None
 
-    loss_reduction = "sequence_mean" if arm == "protocol_pack_seq_norm" else "token_mean"
+    loss_reduction, length_alpha, fixed_denom = arm_loss_config(
+        arm, pack_seq_len=pack_seq_len, target_rows_per_step=target_rows_per_step
+    )
     err_weights = _compute_balanced_err_weights(suite.train, device)
 
     # Pre-build deterministic epoch step lists on CPU so host collation never pollutes GPU step timing
@@ -1519,6 +1563,8 @@ def train_single_arm_seed(
                     mb,
                     loss_reduction=loss_reduction,
                     err_class_weights=err_weights,
+                    length_alpha=length_alpha,
+                    fixed_denom=fixed_denom,
                 )
                 weight = (float(mb_lm_cnt) / float(step_lm_toks)) if len(mbs_dev) > 1 else 1.0
                 scaled_loss = mb_loss * weight
