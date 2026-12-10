@@ -15,6 +15,7 @@ Addresses common causes of low single-GPU throughput on science/protocol tasks:
 from __future__ import annotations
 
 import hashlib
+import math
 import statistics
 import time
 import warnings
@@ -1819,6 +1820,36 @@ def _per_sequence_inv_len_weights(
     return tok_inv_len, k_seqs
 
 
+def length_power_token_weights(
+    labels: Tensor,
+    active: Tensor,
+    alpha: float,
+    *,
+    seq_id: Tensor | None = None,
+    cu_seqlens: Tensor | None = None,
+) -> Tensor:
+    """Unnormalized per-token weights `len_m ** (alpha - 1)` on the active tokens of each packed protocol.
+
+    Summed over the tokens of protocol `m` the weight is `len_m ** alpha`, so dividing the weighted loss
+    by the total weight interpolates between `sequence_mean` (`alpha=0`) and `token_mean` (`alpha=1`).
+    Without `seq_id` / `cu_seqlens` every row is treated as one protocol.
+    """
+    a = float(alpha)
+    if not math.isfinite(a):
+        raise ValueError(f"length alpha must be finite, got {alpha}")
+    active_f = active.to(torch.float32)
+    if seq_id is None and cu_seqlens is None:
+        act2d = active_f.unsqueeze(0) if active_f.ndim == 1 else active_f
+        row_len = act2d.sum(dim=-1, keepdim=True)
+        inv = torch.where(row_len > 0, 1.0 / row_len.clamp(min=1.0), torch.zeros_like(row_len))
+        tok_inv_len = (inv * act2d).reshape(active_f.shape)
+    else:
+        tok_inv_len, _ = _per_sequence_inv_len_weights(labels, active, seq_id=seq_id, cu_seqlens=cu_seqlens)
+    if a == 1.0:
+        return active_f
+    return torch.where(active, tok_inv_len.clamp(min=1e-30).pow(1.0 - a), torch.zeros_like(active_f))
+
+
 def packed_sequence_ce_loss(
     logits: Tensor,
     labels: Tensor,
@@ -1828,6 +1859,7 @@ def packed_sequence_ce_loss(
     cu_seqlens: Tensor | None = None,
     token_weights: Tensor | None = None,
     fixed_denom: float | None = None,
+    length_alpha: float = 1.0,
     ignore_index: int = IGNORE_LABEL,
 ) -> Tensor:
     """Compute cross-entropy loss over packed variable-length protocol sequences without length bias.
@@ -1841,6 +1873,9 @@ def packed_sequence_ce_loss(
                                   per sequence when `seq_id` or `cu_seqlens` is provided).
       - `'token_mean'`          : legacy flat active-token mean reduction.
       - `'fixed_horizon'`       : divides summed active loss by constant `fixed_denom` to avoid tail-batch LR spikes.
+      - `'length_power'`        : weights each packed protocol's summed token loss by `len ** (length_alpha - 1)`
+                                  and normalizes by the total weight, `sum_m len_m ** length_alpha`.
+                                  `length_alpha=1` equals `'token_mean'`, `length_alpha=0` equals `'sequence_mean'`.
     """
     logits_f32 = logits.float()
     if labels.numel() == 0:
@@ -1886,6 +1921,11 @@ def packed_sequence_ce_loss(
             k_seqs > 0, (tok_loss * tok_inv_len).sum() / k_seqs.clamp(min=1.0), logits_f32.sum() * 0.0
         )
 
+    if loss_reduction == "length_power":
+        w = length_power_token_weights(labels, active, length_alpha, seq_id=seq_id, cu_seqlens=cu_seqlens)
+        denom = w.sum()
+        return torch.where(denom > 0, (tok_loss * w).sum() / denom.clamp(min=1e-12), logits_f32.sum() * 0.0)
+
     if loss_reduction == "curriculum_weighted":
         if token_weights is None:
             raise ValueError("token_weights is required when loss_reduction='curriculum_weighted'")
@@ -1902,7 +1942,7 @@ def packed_sequence_ce_loss(
 
     raise ValueError(
         f"Unsupported loss_reduction={loss_reduction!r}; expected 'sequence_mean', "
-        "'curriculum_weighted', 'token_mean', or 'fixed_horizon'"
+        "'curriculum_weighted', 'token_mean', 'fixed_horizon', or 'length_power'"
     )
 
 

@@ -1,0 +1,73 @@
+{
+  "benchmark": "dense_checker_graph_replay",
+  "device": "cpu",
+  "machine": {
+    "platform": "Linux-6.12.113+-x86_64-with-glibc2.41",
+    "processor": "",
+    "python_version": "3.11.16",
+    "torch_version": "2.15.0+cu132",
+    "torch_num_threads": 8,
+    "gpu_name": null
+  },
+  "rows": [
+    {
+      "batch_size": 1,
+      "max_steps": 24,
+      "python_ms": 0.01,
+      "cpu_csr_parity": true,
+      "cpu_csr_ms": 2.003,
+      "dense_eager_parity": true,
+      "dense_eager_ms": 8.888,
+      "dense_graph_ms": null,
+      "dense_compiled_ms": null
+    },
+    {
+      "batch_size": 64,
+      "max_steps": 24,
+      "python_ms": 0.558,
+      "cpu_csr_parity": true,
+      "cpu_csr_ms": 3.292,
+      "dense_eager_parity": true,
+      "dense_eager_ms": 9.826,
+      "dense_graph_ms": null,
+      "dense_compiled_ms": null
+    },
+    {
+      "batch_size": 1024,
+      "max_steps": 24,
+      "python_ms": 9.226,
+      "cpu_csr_parity": true,
+      "cpu_csr_ms": 6.44,
+      "dense_eager_parity": true,
+      "dense_eager_ms": 14.385,
+      "dense_graph_ms": null,
+      "dense_compiled_ms": null
+    },
+    {
+      "batch_size": 16384,
+      "max_steps": 24,
+      "python_ms": 168.06,
+      "cpu_csr_parity": true,
+      "cpu_csr_ms": 67.854,
+      "dense_eager_parity": true,
+      "dense_eager_ms": 100.072,
+      "dense_graph_ms": null,
+      "dense_compiled_ms": null
+    }
+  ],
+  "dense_call_profile": {
+    "1": {
+      "aten_op_calls": 14665,
+      "host_syncs": 6
+    },
+    "1024": {
+      "aten_op_calls": 14719,
+      "host_syncs": 6
+    }
+  },
+  "baseline_gpu_eager_ms": {
+    "1": 112.974,
+    "1024": 114.663,
+    "source": "benchmarks/results/parts_gpu/recipe1_validation.json"
+  }
+}
