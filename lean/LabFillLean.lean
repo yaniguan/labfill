@@ -1232,4 +1232,559 @@ theorem informative_group_iff_positive_weight (g : PromptGroupSpec) :
 #guard isInformativePromptGroup { groupId := 3, numRollouts := 8, numPassed := 4, tokenLen := 512 } == true
 #guard frontierVarianceWeight { groupId := 3, numRollouts := 8, numPassed := 4, tokenLen := 512 } == 16
 
+/-! ## 6. FuzzyDilutionIR: Fuzzy Serial-Dilution & Plate-Fill IR with Compounding `α`-Cut Error Bounds (#52) -/
+
+/-- Closed integer interval `[lo, hi]` representing exact fixed-point physical quantities
+    (`nL` liquid volumes and `fmol = 10⁻³ pmol` dissolved solute masses). -/
+@[ext]
+structure Interval where
+  lo : Int
+  hi : Int
+  deriving DecidableEq, Repr
+
+def Interval.wf (iv : Interval) : Prop := iv.lo ≤ iv.hi
+
+def Interval.mem (x : Int) (iv : Interval) : Prop := iv.lo ≤ x ∧ x ≤ iv.hi
+
+def Interval.subsetB (a b : Interval) : Bool :=
+  decide (b.lo ≤ a.lo ∧ a.hi ≤ b.hi)
+
+def Interval.add (a b : Interval) : Interval :=
+  { lo := a.lo + b.lo, hi := a.hi + b.hi }
+
+def Interval.sub (a b : Interval) : Interval :=
+  { lo := a.lo - b.hi, hi := a.hi - b.lo }
+
+theorem Interval.add_mem_sound {a b : Interval} {x y : Int}
+    (hx : a.mem x) (hy : b.mem y) : (a.add b).mem (x + y) := by
+  simp only [Interval.mem, Interval.add] at *
+  omega
+
+theorem Interval.sub_mem_sound {a b : Interval} {x y : Int}
+    (hx : a.mem x) (hy : b.mem y) : (a.sub b).mem (x - y) := by
+  simp only [Interval.mem, Interval.sub] at *
+  omega
+
+/-- Trapezoidal fixed-point fuzzy quantity `⟨suppLo, coreLo, coreHi, suppHi⟩`:
+    - `[coreLo, coreHi]` (`α = 1000` permille) is the nominal `1`-cut core.
+    - `[suppLo, suppHi]` (`α = 0` permille) is the full plausible `0`-cut support. -/
+structure FuzzyVal where
+  suppLo : Int
+  coreLo : Int
+  coreHi : Int
+  suppHi : Int
+  label  : String := "crisp"
+  deriving DecidableEq, Repr
+
+def FuzzyVal.wfB (q : FuzzyVal) : Bool :=
+  decide (q.suppLo ≤ q.coreLo ∧ q.coreLo ≤ q.coreHi ∧ q.coreHi ≤ q.suppHi)
+
+def FuzzyVal.crisp (v : Int) (lbl : String := "crisp") : FuzzyVal :=
+  { suppLo := v, coreLo := v, coreHi := v, suppHi := v, label := lbl }
+
+def FuzzyVal.withTol (v tol : Int) (lbl : String := "tol") : FuzzyVal :=
+  let t := if 0 ≤ tol then tol else 0
+  { suppLo := v - t, coreLo := v, coreHi := v, suppHi := v + t, label := lbl }
+
+def FuzzyVal.coreInterval (q : FuzzyVal) : Interval :=
+  { lo := q.coreLo, hi := q.coreHi }
+
+def FuzzyVal.supportInterval (q : FuzzyVal) : Interval :=
+  { lo := q.suppLo, hi := q.suppHi }
+
+def FuzzyVal.defuzzCore (q : FuzzyVal) : Int :=
+  (q.coreLo + q.coreHi) / 2
+
+/-- Outward-rounded conservative integer `α`-cut for `α ∈ [0, 1000]` permille. -/
+def FuzzyVal.alphaCut (q : FuzzyVal) (alphaPermille : Nat) : Interval :=
+  { lo := q.suppLo + ((q.coreLo - q.suppLo) * min (alphaPermille : Int) 1000) / 1000
+    hi := q.suppHi - ((q.suppHi - q.coreHi) * min (alphaPermille : Int) 1000) / 1000 }
+
+theorem FuzzyVal.alphaCut_zero (q : FuzzyVal) :
+    q.alphaCut 0 = q.supportInterval := by
+  have hm0 : min ((0 : Nat) : Int) 1000 = 0 := by decide
+  ext <;> simp only [FuzzyVal.alphaCut, FuzzyVal.supportInterval, hm0,
+                     Int.mul_zero, Int.zero_ediv, Int.add_zero, Int.sub_zero]
+
+theorem FuzzyVal.alphaCut_thousand (q : FuzzyVal) :
+    q.alphaCut 1000 = q.coreInterval := by
+  have h1 : ((q.coreLo - q.suppLo) * 1000) / 1000 = q.coreLo - q.suppLo :=
+    Int.mul_ediv_cancel (q.coreLo - q.suppLo) (by decide)
+  have h2 : ((q.suppHi - q.coreHi) * 1000) / 1000 = q.suppHi - q.coreHi :=
+    Int.mul_ediv_cancel (q.suppHi - q.coreHi) (by decide)
+  have hm : min ((1000 : Nat) : Int) 1000 = 1000 := by decide
+  ext <;> simp only [FuzzyVal.alphaCut, FuzzyVal.coreInterval, hm, h1, h2] <;> omega
+
+/-- Antitone Nesting Theorem of `α`-cuts (`α₁ ≤ α₂ ⟹ [q]_{α₂} ⊆ [q]_{α₁}`). -/
+theorem alphaCut_antitone (q : FuzzyVal) (hwf : q.wfB = true)
+    {a1 a2 : Nat} (hle : a1 ≤ a2) :
+    ∀ x : Int, (q.alphaCut a2).mem x → (q.alphaCut a1).mem x := by
+  simp only [FuzzyVal.wfB, decide_eq_true_eq] at hwf
+  intro x hx
+  simp only [FuzzyVal.alphaCut, Interval.mem] at *
+  have hmle : min (a1 : Int) 1000 ≤ min (a2 : Int) 1000 := by omega
+  have hd1 : 0 ≤ q.coreLo - q.suppLo := by omega
+  have hd2 : 0 ≤ q.suppHi - q.coreHi := by omega
+  have hmul1 : (q.coreLo - q.suppLo) * min (a1 : Int) 1000 ≤
+               (q.coreLo - q.suppLo) * min (a2 : Int) 1000 :=
+    Int.mul_le_mul_of_nonneg_left hmle hd1
+  have hmul2 : (q.suppHi - q.coreHi) * min (a1 : Int) 1000 ≤
+               (q.suppHi - q.coreHi) * min (a2 : Int) 1000 :=
+    Int.mul_le_mul_of_nonneg_left hmle hd2
+  have hdiv1 : ((q.coreLo - q.suppLo) * min (a1 : Int) 1000) / 1000 ≤
+               ((q.coreLo - q.suppLo) * min (a2 : Int) 1000) / 1000 :=
+    Int.ediv_le_ediv (by decide) hmul1
+  have hdiv2 : ((q.suppHi - q.coreHi) * min (a1 : Int) 1000) / 1000 ≤
+               ((q.suppHi - q.coreHi) * min (a2 : Int) 1000) / 1000 :=
+    Int.ediv_le_ediv (by decide) hmul2
+  omega
+
+/-- Initial well volume (`nL`) and dissolved solute mass (`fmol = 10⁻³ pmol`) specification. -/
+structure FuzzyDilutionWellSpec where
+  wellId         : Nat
+  name           : String
+  initVolNl      : Int
+  initSoluteFmol : Int := 0
+  deadVolNl      : Int := 10000
+  capVolNl       : Int := 360000
+  deriving DecidableEq, Repr
+
+/-- Abstract `α`-cut volume and compounding solute-mass envelope for a microplate well. -/
+structure FuzzyDilutionWellState where
+  volNl      : Interval
+  soluteFmol : Interval
+  deadVolNl  : Int
+  capVolNl   : Int
+  deriving DecidableEq, Repr
+
+def initFuzzyDilutionWell (w : FuzzyDilutionWellSpec) : FuzzyDilutionWellState :=
+  { volNl      := { lo := w.initVolNl, hi := w.initVolNl }
+    soluteFmol := { lo := w.initSoluteFmol, hi := w.initSoluteFmol }
+    deadVolNl  := w.deadVolNl
+    capVolNl   := w.capVolNl }
+
+/-- Microplate fill & serial-dilution stage primitives (`FuzzyDilutionStage`). -/
+inductive FuzzyDilutionStage where
+  | diluentPrefill (src : Nat) (dsts : List Nat) (volNl : FuzzyVal) (pipTolNl : Int := 0)
+  | stockSpike (src dst : Nat) (volNl : FuzzyVal) (pipTolNl : Int := 0)
+  | serialTransfer (src dst : Nat) (volNl : FuzzyVal) (pipTolNl : Int := 0) (mixCycles : Nat := 5)
+  | multichannelFill (src : Nat) (colWells : List Nat) (volNl : FuzzyVal) (pipTolNl : Int := 0)
+  deriving DecidableEq, Repr
+
+/-- Complete multi-stage microplate serial-dilution & fill program. -/
+structure FuzzyDilutionProgram where
+  name   : String
+  wells  : List FuzzyDilutionWellSpec
+  stages : List FuzzyDilutionStage
+  deriving DecidableEq, Repr
+
+def lookupDilutionWell : List (Nat × FuzzyDilutionWellState) → Nat → Option FuzzyDilutionWellState
+  | [], _ => none
+  | (k, ws) :: rest, wid => if k = wid then some ws else lookupDilutionWell rest wid
+
+def updateDilutionWell :
+    List (Nat × FuzzyDilutionWellState) → Nat → FuzzyDilutionWellState →
+      List (Nat × FuzzyDilutionWellState)
+  | [], _, _ => []
+  | (k, ws) :: rest, wid, wsNew =>
+    if k = wid then (k, wsNew) :: updateDilutionWell rest wid wsNew
+    else (k, ws) :: updateDilutionWell rest wid wsNew
+
+/-- Outward-rounded transferred solute mass interval (`fmol`) when aspirating `effVol` (`nL`)
+    from a source well holding volume `srcVol` (`nL`) and solute `srcMass` (`fmol`):
+    `lo = floor(srcMass.lo * effVol.lo / srcVol.hi)`
+    `hi = ceil(srcMass.hi * effVol.hi / srcVol.lo)`. -/
+def movedSoluteInterval (srcMass srcVol effVol : Interval) : Interval :=
+  if srcVol.lo ≤ 0 || srcVol.hi ≤ 0 then
+    { lo := 0, hi := 0 }
+  else
+    { lo := (max 0 srcMass.lo * max 0 effVol.lo) / srcVol.hi
+      hi := (max 0 srcMass.hi * max 0 effVol.hi + srcVol.lo - 1) / srcVol.lo }
+
+private theorem int_ediv_antitone_pos_denom {a b1 b2 : Int}
+    (ha : 0 ≤ a) (hb1 : 0 < b1) (hle : b1 ≤ b2) :
+    a / b2 ≤ a / b1 := by
+  cases a with
+  | negSucc _ => omega
+  | ofNat na =>
+    cases b1 with
+    | negSucc _ => omega
+    | ofNat nb1 =>
+      cases b2 with
+      | negSucc _ => omega
+      | ofNat nb2 =>
+        simp only [Int.ofNat_eq_natCast] at hb1 hle
+        have h1 : 0 < nb1 := by omega
+        have h2 : nb1 ≤ nb2 := by omega
+        exact Int.ofNat_le.mpr (Nat.div_le_div_left h2 h1)
+
+/-- Pure pairwise volume & compounding-solute abstract transfer transformer. -/
+def evalFuzzyDilutionPair (alphaPermille : Nat)
+    (wsSrc wsDst : FuzzyDilutionWellState)
+    (src dst : Nat) (volNl : FuzzyVal) (pipTolNl : Int) :
+    Except String (FuzzyDilutionWellState × FuzzyDilutionWellState) :=
+  if !volNl.wfB then
+    .error s!"malformed fuzzy trapezoid on dilution transfer({src}->{dst})"
+  else if src = dst then
+    .error s!"self-dilution transfer disallowed on well {src}"
+  else if wsSrc.soluteFmol.lo < 0 || wsSrc.soluteFmol.hi < wsSrc.soluteFmol.lo then
+    .error s!"invalid source solute interval on well {src}"
+  else
+    let tol := max 0 pipTolNl
+    let baseIv := volNl.alphaCut alphaPermille
+    let effVol : Interval := { lo := baseIv.lo - tol, hi := baseIv.hi + tol }
+    if effVol.lo ≤ 0 then
+      .error s!"non-positive dilution transfer lower bound {effVol.lo} nL ({volNl.label})"
+    else if wsSrc.volNl.lo < effVol.hi || wsSrc.volNl.hi < wsSrc.volNl.lo then
+      .error s!"source well {src} insufficient volume {wsSrc.volNl.lo} nL for max aliquot {effVol.hi} nL"
+    else
+      let newSrcVol := wsSrc.volNl.sub effVol
+      let newDstVol := wsDst.volNl.add effVol
+      if newSrcVol.lo < wsSrc.deadVolNl then
+        .error s!"source well {src} dead-volume underflow at α={alphaPermille}‰: min remaining {newSrcVol.lo} nL < deadVol {wsSrc.deadVolNl} nL"
+      else if newDstVol.hi > wsDst.capVolNl then
+        .error s!"dest well {dst} capacity overflow at α={alphaPermille}‰: max {newDstVol.hi} nL > cap {wsDst.capVolNl} nL"
+      else
+        let movedMass := movedSoluteInterval wsSrc.soluteFmol wsSrc.volNl effVol
+        let rawSrcMass := wsSrc.soluteFmol.sub movedMass
+        let newSrcMass : Interval := { lo := max 0 rawSrcMass.lo, hi := max 0 rawSrcMass.hi }
+        let newDstMass := wsDst.soluteFmol.add movedMass
+        .ok ({ wsSrc with volNl := newSrcVol, soluteFmol := newSrcMass },
+             { wsDst with volNl := newDstVol, soluteFmol := newDstMass })
+
+/-- Fold a 1-to-many dilution/fill transfer across a list of destination wells. -/
+def foldFuzzyMultiFill (alphaPermille : Nat) (src : Nat) (volNl : FuzzyVal) (pipTolNl : Int)
+    (st : List (Nat × FuzzyDilutionWellState)) :
+    List Nat → Except String (List (Nat × FuzzyDilutionWellState))
+  | [] => .ok st
+  | dst :: rest =>
+    match lookupDilutionWell st src, lookupDilutionWell st dst with
+    | none, _ => .error s!"undeclared source well {src}"
+    | _, none => .error s!"undeclared destination well {dst}"
+    | some wsSrc, some wsDst =>
+      match evalFuzzyDilutionPair alphaPermille wsSrc wsDst src dst volNl pipTolNl with
+      | .error e => .error e
+      | .ok (wsSrc', wsDst') =>
+        let st1 := updateDilutionWell st src wsSrc'
+        let st2 := updateDilutionWell st1 dst wsDst'
+        foldFuzzyMultiFill alphaPermille src volNl pipTolNl st2 rest
+
+/-- Execute one `FuzzyDilutionStage` at confidence level `alphaPermille ∈ [0, 1000]`. -/
+def stepFuzzyDilutionAtAlpha (alphaPermille : Nat)
+    (st : List (Nat × FuzzyDilutionWellState)) (stage : FuzzyDilutionStage) :
+    Except String (List (Nat × FuzzyDilutionWellState)) :=
+  match stage with
+  | .diluentPrefill src dsts volNl pipTolNl =>
+    if dsts.isEmpty then .error s!"diluentPrefill(src={src}) requires non-empty destination list"
+    else foldFuzzyMultiFill alphaPermille src volNl pipTolNl st dsts
+
+  | .stockSpike src dst volNl pipTolNl =>
+    foldFuzzyMultiFill alphaPermille src volNl pipTolNl st [dst]
+
+  | .serialTransfer src dst volNl pipTolNl mixCycles =>
+    if mixCycles < 3 then
+      .error s!"serialTransfer({src}->{dst}) requires >= 3 homogenization mix cycles (got {mixCycles})"
+    else
+      foldFuzzyMultiFill alphaPermille src volNl pipTolNl st [dst]
+
+  | .multichannelFill src colWells volNl pipTolNl =>
+    if colWells.isEmpty then .error s!"multichannelFill(src={src}) requires non-empty column wells"
+    else foldFuzzyMultiFill alphaPermille src volNl pipTolNl st colWells
+
+/-- Run a multi-stage `FuzzyDilutionProgram` at confidence level `alphaPermille ∈ [0, 1000]`. -/
+def runFuzzyDilutionAtAlpha (alphaPermille : Nat) (prog : FuzzyDilutionProgram) :
+    Except String (List (Nat × FuzzyDilutionWellState)) := do
+  for w in prog.wells do
+    if !(0 ≤ w.deadVolNl && w.deadVolNl ≤ w.capVolNl &&
+         0 ≤ w.initVolNl && w.initVolNl ≤ w.capVolNl && 0 ≤ w.initSoluteFmol) then
+      throw s!"invalid initial well bounds on {w.name}"
+  let initSt := prog.wells.map (fun w => (w.wellId, initFuzzyDilutionWell w))
+  prog.stages.foldlM (stepFuzzyDilutionAtAlpha alphaPermille) initSt
+
+/-! ### Dual Possibility (`Π`) / Necessity (`N`) Classifier & Core Auto-Narrowing -/
+
+inductive FuzzyDilutionVerdict where
+  | necessarilySafe (finalState : List (Nat × FuzzyDilutionWellState))
+  | coreSafeNeedsNarrowing (tailHazard : String) (narrowedState : List (Nat × FuzzyDilutionWellState))
+  | necessarilyUnsafe (reason : String)
+  deriving DecidableEq, Repr
+
+def clampDilutionValToCore (q : FuzzyVal) : FuzzyVal :=
+  { suppLo := q.coreLo, coreLo := q.coreLo, coreHi := q.coreHi, suppHi := q.coreHi,
+    label := q.label ++ "[core]" }
+
+def narrowDilutionStageToCore : FuzzyDilutionStage → FuzzyDilutionStage
+  | .diluentPrefill src dsts v tol    => .diluentPrefill src dsts (clampDilutionValToCore v) tol
+  | .stockSpike src dst v tol         => .stockSpike src dst (clampDilutionValToCore v) tol
+  | .serialTransfer src dst v tol cyc => .serialTransfer src dst (clampDilutionValToCore v) tol cyc
+  | .multichannelFill src cols v tol  => .multichannelFill src cols (clampDilutionValToCore v) tol
+
+def narrowDilutionProgramToCore (prog : FuzzyDilutionProgram) : FuzzyDilutionProgram :=
+  { prog with name   := prog.name ++ " [Core-Narrowed]",
+              stages := prog.stages.map narrowDilutionStageToCore }
+
+def compileFuzzyDilutionIR (prog : FuzzyDilutionProgram) : FuzzyDilutionVerdict :=
+  match runFuzzyDilutionAtAlpha 0 prog with
+  | .ok st0 => .necessarilySafe st0
+  | .error tailErr =>
+      match runFuzzyDilutionAtAlpha 0 (narrowDilutionProgramToCore prog) with
+      | .ok stNar => .coreSafeNeedsNarrowing tailErr stNar
+      | .error coreErr => .necessarilyUnsafe coreErr
+
+/-! ### Machine-Checked Compounding Dilution Soundness Theorems -/
+
+/-- Compounding Volume & Solute Enclosure Soundness Theorem (`fuzzy_dilution_step_encloses_concrete`):
+    For ANY concrete source volume `sVol ∈ wsSrc.volNl`, concrete source solute `sMass ∈ wsSrc.soluteFmol`,
+    concrete destination volume `dVol ∈ wsDst.volNl`, concrete destination solute `dMass ∈ wsDst.soluteFmol`,
+    nominal aliquot `vNom ∈ [volNl]_α`, and hardware pipette error `|deltaPip| ≤ pipTolNl`,
+    whenever `evalFuzzyDilutionPair` succeeds with `(wsSrc', wsDst')`:
+    1. Concrete post-step volumes `sVol - vAct` and `dVol + vAct` lie inside `wsSrc'.volNl` and
+       `wsDst'.volNl`, respecting `deadVolNl` and `capVolNl`.
+    2. Concrete transferred solute `movedAct = (sMass * vAct) / sVol` lies inside
+       `movedSoluteInterval`, AND post-step remaining source solute `sMass - movedAct` and
+       destination solute `dMass + movedAct` lie inside `wsSrc'.soluteFmol` and `wsDst'.soluteFmol`! -/
+theorem fuzzy_dilution_step_encloses_concrete
+    (alpha : Nat)
+    (wsSrc wsDst wsSrc' wsDst' : FuzzyDilutionWellState)
+    (src dst : Nat) (volNl : FuzzyVal) (pipTolNl : Int)
+    (hpipNonneg : 0 ≤ pipTolNl)
+    (hok : evalFuzzyDilutionPair alpha wsSrc wsDst src dst volNl pipTolNl = .ok (wsSrc', wsDst'))
+    {sVol sMass dVol dMass vNom deltaPip : Int}
+    (hsVol : wsSrc.volNl.mem sVol)
+    (hsMass : wsSrc.soluteFmol.mem sMass)
+    (hdVol : wsDst.volNl.mem dVol)
+    (hdMass : wsDst.soluteFmol.mem dMass)
+    (hvNom : (volNl.alphaCut alpha).mem vNom)
+    (hdelta : -pipTolNl ≤ deltaPip ∧ deltaPip ≤ pipTolNl) :
+    let vAct := vNom + deltaPip
+    let movedAct := (sMass * vAct) / sVol
+    wsSrc'.volNl.mem (sVol - vAct) ∧
+    wsDst'.volNl.mem (dVol + vAct) ∧
+    wsSrc.deadVolNl ≤ sVol - vAct ∧
+    dVol + vAct ≤ wsDst.capVolNl ∧
+    wsSrc'.soluteFmol.mem (sMass - movedAct) ∧
+    wsDst'.soluteFmol.mem (dMass + movedAct) := by
+  unfold evalFuzzyDilutionPair at hok
+  dsimp only [] at hok
+  split at hok
+  · contradiction
+  · split at hok
+    · contradiction
+    · split at hok
+      · contradiction
+      · split at hok
+        · contradiction
+        · split at hok
+          · contradiction
+          · split at hok
+            · contradiction
+            · split at hok
+              · contradiction
+              · rename_i hwf hne hmassWf hpos hsrcEnough hdead hcap
+                injection hok with hpair
+                injection hpair with hsrcEq hdstEq
+                subst hsrcEq hdstEq
+                have htol : max 0 pipTolNl = pipTolNl := by omega
+                rw [htol] at hpos hsrcEnough hdead hcap ⊢
+                simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hmassWf hsrcEnough
+                simp only [Interval.mem, Interval.add, Interval.sub] at *
+                have hvActLo : (volNl.alphaCut alpha).lo - pipTolNl ≤ vNom + deltaPip := by omega
+                have hvActHi : vNom + deltaPip ≤ (volNl.alphaCut alpha).hi + pipTolNl := by omega
+                have hvActPos : 0 < vNom + deltaPip := by omega
+                have hsVolLoPos : 0 < wsSrc.volNl.lo := by omega
+                have hsVolHiPos : 0 < wsSrc.volNl.hi := by omega
+                have hsVolPos : 0 < sVol := by omega
+                have hvActLeSVol : vNom + deltaPip ≤ sVol := by omega
+                have hsMassNonneg : 0 ≤ sMass := by omega
+                -- Prove `movedAct = (sMass * (vNom + deltaPip)) / sVol` lies in `movedSoluteInterval`
+                have hcondFalse : (wsSrc.volNl.lo ≤ 0 || wsSrc.volNl.hi ≤ 0) = false := by
+                  simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]
+                  omega
+                unfold movedSoluteInterval
+                rw [hcondFalse]
+                simp only [Bool.false_eq_true, ↓reduceIte]
+                have hmaxMlo : max 0 wsSrc.soluteFmol.lo = wsSrc.soluteFmol.lo := by omega
+                have hmaxMhi : max 0 wsSrc.soluteFmol.hi = wsSrc.soluteFmol.hi := by omega
+                have hmaxVlo : max 0 ((volNl.alphaCut alpha).lo - pipTolNl) =
+                               (volNl.alphaCut alpha).lo - pipTolNl := by omega
+                have hmaxVhi : max 0 ((volNl.alphaCut alpha).hi + pipTolNl) =
+                               (volNl.alphaCut alpha).hi + pipTolNl := by omega
+                rw [hmaxMlo, hmaxMhi, hmaxVlo, hmaxVhi]
+                have hprodNonneg : 0 ≤ sMass * (vNom + deltaPip) :=
+                  Int.mul_nonneg hsMassNonneg (by omega)
+                -- Lower bound on movedAct
+                have hmulLo1 : wsSrc.soluteFmol.lo * ((volNl.alphaCut alpha).lo - pipTolNl) ≤
+                               sMass * ((volNl.alphaCut alpha).lo - pipTolNl) :=
+                  Int.mul_le_mul_of_nonneg_right hsMass.1 (by omega)
+                have hmulLo2 : sMass * ((volNl.alphaCut alpha).lo - pipTolNl) ≤
+                               sMass * (vNom + deltaPip) :=
+                  Int.mul_le_mul_of_nonneg_left hvActLo hsMassNonneg
+                have hdivLo1 : (wsSrc.soluteFmol.lo * ((volNl.alphaCut alpha).lo - pipTolNl)) / wsSrc.volNl.hi ≤
+                               (sMass * (vNom + deltaPip)) / wsSrc.volNl.hi :=
+                  Int.ediv_le_ediv (by omega) (by omega)
+                have hdivLo2 : (sMass * (vNom + deltaPip)) / wsSrc.volNl.hi ≤
+                               (sMass * (vNom + deltaPip)) / sVol :=
+                  int_ediv_antitone_pos_denom hprodNonneg hsVolPos hsVol.2
+                -- Upper bound on movedAct
+                have hmulHi1 : sMass * (vNom + deltaPip) ≤ wsSrc.soluteFmol.hi * (vNom + deltaPip) :=
+                  Int.mul_le_mul_of_nonneg_right hsMass.2 (by omega)
+                have hmulHi2 : wsSrc.soluteFmol.hi * (vNom + deltaPip) ≤
+                               wsSrc.soluteFmol.hi * ((volNl.alphaCut alpha).hi + pipTolNl) :=
+                  Int.mul_le_mul_of_nonneg_left hvActHi (by omega)
+                have hdivHi1 : (sMass * (vNom + deltaPip)) / sVol ≤
+                               (sMass * (vNom + deltaPip)) / wsSrc.volNl.lo :=
+                  int_ediv_antitone_pos_denom hprodNonneg hsVolLoPos hsVol.1
+                have hdivHi2 : (sMass * (vNom + deltaPip)) / wsSrc.volNl.lo ≤
+                               (wsSrc.soluteFmol.hi * ((volNl.alphaCut alpha).hi + pipTolNl) +
+                                 wsSrc.volNl.lo - 1) / wsSrc.volNl.lo :=
+                  Int.ediv_le_ediv (by omega) (by omega)
+                -- Also `movedAct <= sMass` because `vAct <= sVol`!
+                have hmovedLeSMass : (sMass * (vNom + deltaPip)) / sVol ≤ sMass := by
+                  have hleSelf : sMass * (vNom + deltaPip) ≤ sMass * sVol :=
+                    Int.mul_le_mul_of_nonneg_left hvActLeSVol hsMassNonneg
+                  have hdivSelf : (sMass * (vNom + deltaPip)) / sVol ≤ (sMass * sVol) / sVol :=
+                    Int.ediv_le_ediv (by omega) hleSelf
+                  have hcancel : (sMass * sVol) / sVol = sMass :=
+                    Int.mul_ediv_cancel sMass (by omega)
+                  omega
+                have hmovedNonneg : 0 ≤ (sMass * (vNom + deltaPip)) / sVol :=
+                  Int.ediv_nonneg hprodNonneg (by omega)
+                omega
+
+/-- Auto-Narrowing Dilution Soundness Theorem (`narrowed_dilution_safe`):
+    1. Whenever `compileFuzzyDilutionIR` returns `.necessarilySafe st0`, full `0`-cut support
+       verification `runFuzzyDilutionAtAlpha 0 prog` succeeded with `st0`.
+    2. Whenever `compileFuzzyDilutionIR` returns `.coreSafeNeedsNarrowing err stNar`, the
+       core-narrowed dilution series `narrowDilutionProgramToCore prog` provably passes full
+       `0`-cut verification (`N(Safe) = 1` on the narrowed envelope!). -/
+theorem narrowed_dilution_safe (prog : FuzzyDilutionProgram) :
+    (∀ st0, compileFuzzyDilutionIR prog = .necessarilySafe st0 →
+      runFuzzyDilutionAtAlpha 0 prog = .ok st0) ∧
+    (∀ err stNar, compileFuzzyDilutionIR prog = .coreSafeNeedsNarrowing err stNar →
+      runFuzzyDilutionAtAlpha 0 prog = .error err ∧
+      runFuzzyDilutionAtAlpha 0 (narrowDilutionProgramToCore prog) = .ok stNar) := by
+  constructor
+  · intro st0 hok
+    unfold compileFuzzyDilutionIR at hok
+    cases h0 : runFuzzyDilutionAtAlpha 0 prog with
+    | ok s =>
+      rw [h0] at hok
+      injection hok with hs
+      subst hs
+      rfl
+    | error e =>
+      rw [h0] at hok
+      cases h1 : runFuzzyDilutionAtAlpha 0 (narrowDilutionProgramToCore prog) <;>
+        (rw [h1] at hok; contradiction)
+  · intro err stNar hnar
+    unfold compileFuzzyDilutionIR at hnar
+    cases h0 : runFuzzyDilutionAtAlpha 0 prog with
+    | ok s =>
+      rw [h0] at hnar
+      contradiction
+    | error e =>
+      rw [h0] at hnar
+      cases h1 : runFuzzyDilutionAtAlpha 0 (narrowDilutionProgramToCore prog) with
+      | ok sn =>
+        rw [h1] at hnar
+        injection hnar with he hsn
+        subst he hsn
+        exact ⟨rfl, rfl⟩
+      | error en =>
+        rw [h1] at hnar
+        contradiction
+
+/-! ### Embedded Lean 4 `plate_protocol` DSL (`declare_syntax_cat` + `macro_rules`) -/
+
+declare_syntax_cat dil_fqty
+syntax "crisp(" term ")"                                   : dil_fqty
+syntax "tol(" term:max "+-" term:max ")"                   : dil_fqty
+syntax "trap(" term "," term "," term "," term ";" str ")" : dil_fqty
+
+syntax "dilfqty%" dil_fqty : term
+
+macro_rules
+  | `(dilfqty% crisp($e))      => `(FuzzyVal.crisp $e)
+  | `(dilfqty% tol($v +- $t))  => `(FuzzyVal.withTol $v $t)
+  | `(dilfqty% trap($a, $b, $c, $d; $lbl)) =>
+      `({ suppLo := $a, coreLo := $b, coreHi := $c, suppHi := $d, label := $lbl : FuzzyVal })
+
+declare_syntax_cat dil_fstage
+syntax "prefill_diluent" term:max "to" "[" term,* "]" "vol" dil_fqty "pipTol" term:max : dil_fstage
+syntax "spike_stock" term:max "->" term:max "vol" dil_fqty "pipTol" term:max : dil_fstage
+syntax "serial_dilute" term:max "->" term:max "vol" dil_fqty "pipTol" term:max "mix" term:max : dil_fstage
+syntax "multichannel_fill" term:max "col" "[" term,* "]" "vol" dil_fqty "pipTol" term:max : dil_fstage
+
+syntax "dilfstage%" dil_fstage : term
+
+macro_rules
+  | `(dilfstage% prefill_diluent $s to [ $[$ds],* ] vol $v:dil_fqty pipTol $tol) =>
+      `(FuzzyDilutionStage.diluentPrefill $s [ $[$ds],* ] (dilfqty% $v) $tol)
+  | `(dilfstage% spike_stock $s -> $d vol $v:dil_fqty pipTol $tol) =>
+      `(FuzzyDilutionStage.stockSpike $s $d (dilfqty% $v) $tol)
+  | `(dilfstage% serial_dilute $s -> $d vol $v:dil_fqty pipTol $tol mix $c) =>
+      `(FuzzyDilutionStage.serialTransfer $s $d (dilfqty% $v) $tol $c)
+  | `(dilfstage% multichannel_fill $s col [ $[$cs],* ] vol $v:dil_fqty pipTol $tol) =>
+      `(FuzzyDilutionStage.multichannelFill $s [ $[$cs],* ] (dilfqty% $v) $tol)
+
+macro "plate_protocol " nm:str " with_wells " "[" ws:term,* "]"
+      " do_stages " "[" ss:dil_fstage,* "]" : term =>
+  `({ name := $nm, wells := [ $[$ws],* ], stages := [ $[dilfstage% $ss],* ] : FuzzyDilutionProgram })
+
+/-! ### `FuzzyDilutionIR` Compile-Time `#guard` Witnesses -/
+
+/-- 3-column 2-fold serial dilution (`100 uL` diluent prefill + `100 uL` stock `1,000,000 fmol`
+    with `±1.5 uL` pipette tolerance): compounding solute intervals bracket nominal
+    `500,000 fmol` (A1 retained), `250,000 fmol` (A2 retained), and `250,000 fmol` (A3 final). -/
+def sampleTwoFoldSerialDilution : FuzzyDilutionProgram :=
+  plate_protocol "TwoFold_3Col_Serial_Dilution"
+    with_wells [
+      { wellId := 96, name := "diluent_trough", initVolNl := 5000000, initSoluteFmol := 0,
+        deadVolNl := 100000, capVolNl := 15000000 },
+      { wellId := 97, name := "stock_10uM", initVolNl := 2000000, initSoluteFmol := 20000000,
+        deadVolNl := 50000, capVolNl := 5000000 },
+      { wellId := 0, name := "A1", initVolNl := 0, initSoluteFmol := 0, deadVolNl := 15000, capVolNl := 300000 },
+      { wellId := 1, name := "A2", initVolNl := 0, initSoluteFmol := 0, deadVolNl := 15000, capVolNl := 300000 },
+      { wellId := 2, name := "A3", initVolNl := 0, initSoluteFmol := 0, deadVolNl := 15000, capVolNl := 300000 }
+    ]
+    do_stages [
+      prefill_diluent 96 to [0, 1, 2] vol crisp(100000) pipTol 1500,
+      spike_stock 97 -> 0 vol crisp(100000) pipTol 1500,
+      serial_dilute 0 -> 1 vol crisp(100000) pipTol 1500 mix 5,
+      serial_dilute 1 -> 2 vol crisp(100000) pipTol 1500 mix 5
+    ]
+
+/-- Tail dead-volume drift (`Π = 1, N < 1`): sloppy prefill `trap(82000, 100000, 100000, 105000)`
+    underflows `deadVol = 15 uL` in `0`-cut tail after transferring `70 +- 1 uL` (`82 - 1 - 71 = 10 < 15`),
+    but succeeds when narrowed to its `100 uL` `1`-cut core (`100 - 1 - 71 = 28 >= 15`)! -/
+def sampleSloppyPrefillDilution : FuzzyDilutionProgram :=
+  plate_protocol "Sloppy_Prefill_Tail_DeadVol_Drift"
+    with_wells [
+      { wellId := 96, name := "diluent_trough", initVolNl := 2000000, initSoluteFmol := 0,
+        deadVolNl := 50000, capVolNl := 5000000 },
+      { wellId := 0, name := "A1", initVolNl := 0, initSoluteFmol := 0, deadVolNl := 15000, capVolNl := 300000 },
+      { wellId := 1, name := "A2", initVolNl := 0, initSoluteFmol := 0, deadVolNl := 15000, capVolNl := 300000 }
+    ]
+    do_stages [
+      prefill_diluent 96 to [0, 1] vol trap(82000, 100000, 100000, 105000; "sloppy_prefill") pipTol 1000,
+      serial_dilute 0 -> 1 vol crisp(70000) pipTol 1000 mix 5
+    ]
+
+#guard match compileFuzzyDilutionIR sampleTwoFoldSerialDilution with
+  | .necessarilySafe st =>
+    match lookupDilutionWell st 2 with
+    | some wsA3 =>
+      -- Nominal A3 post-dilution solute is 250,000 fmol (1,000,000 / 4); verify interval encloses it!
+      wsA3.soluteFmol.lo ≤ 250000 && 250000 ≤ wsA3.soluteFmol.hi &&
+      wsA3.volNl.lo ≤ 200000 && 200000 ≤ wsA3.volNl.hi
+    | none => false
+  | _ => false
+
+#guard match compileFuzzyDilutionIR sampleSloppyPrefillDilution with
+  | .coreSafeNeedsNarrowing _ _ => true
+  | _ => false
+
+#guard (let q : FuzzyVal := { suppLo := 90000, coreLo := 99000, coreHi := 101000, suppHi := 110000 }
+        (q.alphaCut 1000).subsetB (q.alphaCut 500) && (q.alphaCut 500).subsetB (q.alphaCut 0))
+
 end LabFillLean
