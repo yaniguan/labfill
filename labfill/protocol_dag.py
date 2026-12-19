@@ -1794,6 +1794,31 @@ def build_plate_dilution_dag(plan: PlateDilutionPlan | Mapping[str, Any]) -> Pro
     return PlateDilutionDAGCompiler().compile(typed_plan)
 
 
+def derive_transfer_series_chains(
+    dag: ProtocolDAG,
+) -> list[tuple[str, tuple[str, ...], tuple[float, ...]]]:
+    """Re-derive ``(series_id, ordered wells, per-step fold factors)`` from ``transfer`` nodes.
+
+    The chain is rebuilt from the nodes themselves (ordered by ``series_step_k``), not from
+    ``dag.dilution_series_specs``, so a DAG cannot hide a series by omitting its spec.
+    """
+    by_sid: dict[str, list[ProtocolStepNode]] = {}
+    for nd in dag.nodes:
+        if nd.op == "transfer" and nd.series_id is not None and nd.src and nd.dst:
+            by_sid.setdefault(nd.series_id, []).append(nd)
+    chains: list[tuple[str, tuple[str, ...], tuple[float, ...]]] = []
+    for sid in sorted(by_sid):
+        steps = sorted(
+            by_sid[sid],
+            key=lambda n: (n.series_step_k if n.series_step_k is not None else 0, n.step_index),
+        )
+        wells = [canonical_well(steps[0].src)] if is_plate_well(steps[0].src or "") else [str(steps[0].src)]
+        wells.extend(canonical_well(n.dst) if is_plate_well(n.dst or "") else str(n.dst) for n in steps)
+        folds = tuple(float(n.fold_factor) if n.fold_factor is not None else 0.0 for n in steps)
+        chains.append((sid, tuple(wells), folds))
+    return chains
+
+
 # ---------------------------------------------------------------------------
 # Deliverable 3: Deterministic Rules + Formal Mathematical Verifier
 # ---------------------------------------------------------------------------
@@ -1855,6 +1880,8 @@ class PlateDAGVerificationReport:
     final_well_conc_mM: tuple[tuple[float, ...], ...]         # (8, 12) float mM
     schedules_checked: int = 0
     confluence_witness: Mapping[str, Any] = field(default_factory=dict)
+    # None: no prompt was checked; True/False: result of the prompt-to-plan fidelity check
+    intent_fidelity_ok: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1870,6 +1897,7 @@ class PlateDAGVerificationReport:
             "cycle_witness": list(self.cycle_witness),
             "schedules_checked": self.schedules_checked,
             "confluence_witness": dict(self.confluence_witness),
+            "intent_fidelity_ok": self.intent_fidelity_ok,
         }
 
 
@@ -2448,6 +2476,8 @@ class FormalPlateDAGVerifier:
             set(dag.initial_volumes_nl)
             | set(dag.well_capacities_nl)
             | {well_of_index(i) for i in range(NUM_WELLS_96)}
+            | set(dag.waste_containers)
+            | set(dag.diluent_containers)
         )
         for nd in dag.nodes:
             if nd.src:
@@ -2665,6 +2695,39 @@ class FormalPlateDAGVerifier:
         id_to_node: Mapping[str, ProtocolStepNode],
         conservation_violations: list[DAGViolation],
     ) -> None:
+        # Do not trust dilution_series_specs alone: re-derive every series from its transfer chain
+        # and require a declared spec that matches it, so dropping or editing a spec is not silent.
+        spec_by_id = {str(s.get("series_id")): s for s in dag.dilution_series_specs}
+        for sid, chain_wells, chain_folds in derive_transfer_series_chains(dag):
+            spec = spec_by_id.get(sid)
+            if spec is None:
+                conservation_violations.append(
+                    DAGViolation(
+                        code="SERIES_SPEC_MISSING",
+                        message=(
+                            f"Transfer chain {sid!r} over {list(chain_wells)} has no matching "
+                            f"dilution_series_specs entry"
+                        ),
+                        resource=chain_wells[0] if chain_wells else None,
+                    )
+                )
+                continue
+            spec_wells = tuple(canonical_well(str(w)) for w in spec.get("wells", []))
+            spec_fold = float(spec.get("fold_factor", 0.0))
+            if spec_wells != chain_wells or any(
+                not math.isclose(f, spec_fold, rel_tol=1e-9) for f in chain_folds
+            ):
+                conservation_violations.append(
+                    DAGViolation(
+                        code="SERIES_SPEC_MISMATCH",
+                        message=(
+                            f"Series {sid!r} spec wells={list(spec_wells)} fold={spec_fold} != transfer chain "
+                            f"wells={list(chain_wells)} node folds={sorted(set(chain_folds))}"
+                        ),
+                        resource=chain_wells[0] if chain_wells else None,
+                    )
+                )
+
         for spec in dag.dilution_series_specs:
             wells = [str(w) for w in spec.get("wells", [])]
             if not wells:
@@ -2849,6 +2912,8 @@ class FormalPlateDAGVerifier:
             set(dag.initial_volumes_nl)
             | set(dag.well_capacities_nl)
             | {well_of_index(i) for i in range(NUM_WELLS_96)}
+            | set(dag.waste_containers)
+            | set(dag.diluent_containers)
         )
         for nd in dag.nodes:
             if nd.src:
@@ -3593,6 +3658,359 @@ class CompilationResult:
     report: PlateDAGVerificationReport
     attempts: int
     repair_history: tuple[str, ...] = ()
+    # INTENT_VERIFIED: the plan was checked against the environment's own parse of the prompt.
+    # INTENT_UNVERIFIED: the deterministic parser could not parse the prompt, so only the
+    # DAG's internal consistency was checked (``report.ok``); the plan is NOT certified.
+    intent_status: str = "unverified"
+    intent_unverified_reason: str | None = None
+    expected_state: PromptExpectedState | None = None
+
+    @property
+    def certified(self) -> bool:
+        """True only if the DAG verified AND matched the environment-owned prompt expectation."""
+        return bool(self.report.ok and self.intent_status == INTENT_VERIFIED)
+
+
+# ---------------------------------------------------------------------------
+# Environment-owned expected results & prompt-to-plan fidelity (issue #49)
+# ---------------------------------------------------------------------------
+
+INTENT_VERIFIED = "verified"
+INTENT_UNVERIFIED = "unverified"
+
+_DURATION_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(s|sec|seconds?|min|minutes?|h|hr|hours?)\b", re.IGNORECASE)
+_TEMP_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*(?:°\s*)?C\b")
+_CONC_UNIT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(mM|uM|µM|μM|nM|M|x)\b")
+
+
+def _qty(kind: str, value: float | int | Fraction) -> tuple[str, str]:
+    """Canonical hashable quantity key; 9 significant digits absorbs float round-trips."""
+    return (kind, f"{float(value):.9g}")
+
+
+def extract_prompt_quantities(text: str) -> frozenset[tuple[str, str]]:
+    """Every numeric quantity literally stated in the shorthand prompt, in canonical units.
+
+    Kinds: ``volume_nl``, ``conc_mM``, ``fold``, ``mix_cycles``, ``temp_c``, ``duration_s``.
+    Mix and fold expressions are consumed first so ``3x mix`` is not read as a ``3x`` stock.
+    """
+    out: set[tuple[str, str]] = set()
+    rest = text
+    for m in ShorthandPlateDilutionBackend._MIX_RE.finditer(rest):
+        out.add(_qty("mix_cycles", int(m.group(1) or m.group(4))))
+        if m.group(2) and m.group(3):
+            out.add(_qty("volume_nl", parse_volume_to_nl(m.group(2), m.group(3))))
+    rest = ShorthandPlateDilutionBackend._MIX_RE.sub(" ", rest)
+    for m in ShorthandPlateDilutionBackend._FOLD_RE.finditer(rest):
+        out.add(_qty("fold", Fraction(Decimal(m.group(1) or m.group(2)))))
+    rest = ShorthandPlateDilutionBackend._FOLD_RE.sub(" ", rest)
+
+    # Temperatures and durations are only read inside incubation clauses
+    for seg in re.split(r";|\.(?=\s+[A-Za-z])", rest):
+        if not re.search(r"\bincubat", seg, re.IGNORECASE):
+            continue
+        for m in _DURATION_RE.finditer(seg):
+            unit = m.group(2).lower()
+            mult = 3600 if unit.startswith("h") else (60 if unit.startswith("m") else 1)
+            out.add(_qty("duration_s", max(int(round(float(m.group(1)) * mult)), 1)))
+        for m in _TEMP_RE.finditer(_DURATION_RE.sub(" ", seg)):
+            out.add(_qty("temp_c", float(m.group(1))))
+        rest = rest.replace(seg, " ")
+
+    for m in ShorthandPlateDilutionBackend._VOL_RE.finditer(rest):
+        out.add(_qty("volume_nl", parse_volume_to_nl(m.group(1), m.group(2))))
+    rest = ShorthandPlateDilutionBackend._VOL_RE.sub(" ", rest)
+    for m in _CONC_UNIT_RE.finditer(rest):
+        out.add(_qty("conc_mM", parse_conc_to_mM(m.group(1), m.group(2))))
+    return frozenset(out)
+
+
+def _source_conc_mM(dag: ProtocolDAG, src: str) -> Fraction:
+    """Concentration of a source container from its initial volume and solute (not ``initial_conc_mM``)."""
+    v = int(dag.initial_volumes_nl.get(src, 0))
+    if v <= 0:
+        return Fraction(0)
+    return Fraction(Decimal(str(dag.initial_solute_pmol.get(src, 0.0)))) / Fraction(v)
+
+
+def extract_dag_quantities(dag: ProtocolDAG) -> frozenset[tuple[str, str]]:
+    """Every quantity a ``ProtocolDAG`` actually uses, in the same canonical units as the prompt."""
+    out: set[tuple[str, str]] = set()
+    for nd in dag.nodes:
+        if nd.op == "mix":
+            out.add(_qty("volume_nl", nd.mix_volume_nl or nd.volume_nl))
+            if nd.mix_cycles > 0:
+                out.add(_qty("mix_cycles", nd.mix_cycles))
+        elif nd.op in VOLUMETRIC_DAG_OPS:
+            out.add(_qty("volume_nl", nd.volume_nl))
+            if nd.src and not is_plate_well(nd.src) and nd.dst and is_plate_well(nd.dst):
+                c = _source_conc_mM(dag, nd.src)
+                if c > 0:
+                    out.add(_qty("conc_mM", c))
+        elif nd.op == "incubate":
+            if nd.temp_c is not None:
+                out.add(_qty("temp_c", nd.temp_c))
+            out.add(_qty("duration_s", nd.duration_s))
+        if nd.op == "transfer" and nd.fold_factor is not None:
+            out.add(_qty("fold", nd.fold_factor))
+    for spec in dag.dilution_series_specs:
+        if spec.get("fold_factor") is not None:
+            out.add(_qty("fold", float(spec["fold_factor"])))
+        if spec.get("starting_conc_mM"):
+            out.add(_qty("conc_mM", float(spec["starting_conc_mM"])))
+    return frozenset(out)
+
+
+def _plate_transfer_edges(dag: ProtocolDAG) -> tuple[tuple[str, str], ...]:
+    """Sorted multiset of well-to-well transfers: fixes series wells and their order."""
+    return tuple(
+        sorted(
+            (canonical_well(nd.src), canonical_well(nd.dst))
+            for nd in dag.nodes
+            if nd.op == "transfer" and nd.src and nd.dst and is_plate_well(nd.src) and is_plate_well(nd.dst)
+        )
+    )
+
+
+@dataclass(frozen=True)
+class PromptExpectedState:
+    """Expected results the environment derives from the prompt with its own deterministic parser.
+
+    Nothing here is read from the candidate plan: the plan, the reference DAG, the final
+    per-well volume and concentration, and the quantity sets all come from ``prompt``.
+    """
+
+    prompt: str
+    plan: PlateDilutionPlan
+    reference_dag: ProtocolDAG
+    final_well_volumes_nl: tuple[tuple[int, ...], ...]
+    final_well_conc_mM: tuple[tuple[float, ...], ...]
+    prompt_quantities: frozenset[tuple[str, str]]
+    sourced_quantities: frozenset[tuple[str, str]]
+    transfer_edges: tuple[tuple[str, str], ...]
+    series: tuple[tuple[tuple[str, ...], float, float], ...]  # (wells, fold, starting_conc_mM)
+
+    @classmethod
+    def from_prompt(
+        cls,
+        prompt: str,
+        *,
+        parser: ShorthandPlateDilutionBackend | None = None,
+        dag_compiler: PlateDilutionDAGCompiler | None = None,
+        verifier: FormalPlateDAGVerifier | None = None,
+    ) -> PromptExpectedState:
+        """Raises ``AmbiguousDilutionSpecError`` if the deterministic parser cannot parse ``prompt``."""
+        plan = PlateDilutionPlan.from_dict((parser or ShorthandPlateDilutionBackend()).generate_plan_json(prompt))
+        ref_dag = (dag_compiler or PlateDilutionDAGCompiler()).compile(plan)
+        ref_report = (verifier or FormalPlateDAGVerifier()).verify(ref_dag)
+        prompt_q = extract_prompt_quantities(prompt)
+        return cls(
+            prompt=prompt,
+            plan=plan,
+            reference_dag=ref_dag,
+            final_well_volumes_nl=ref_report.final_well_volumes_nl,
+            final_well_conc_mM=ref_report.final_well_conc_mM,
+            prompt_quantities=prompt_q,
+            sourced_quantities=prompt_q | extract_dag_quantities(ref_dag),
+            transfer_edges=_plate_transfer_edges(ref_dag),
+            series=tuple(
+                (
+                    tuple(canonical_well(str(w)) for w in s["wells"]),
+                    float(s["fold_factor"]),
+                    float(s["starting_conc_mM"]),
+                )
+                for s in ref_dag.dilution_series_specs
+            ),
+        )
+
+
+def check_prompt_fidelity(
+    expected: PromptExpectedState,
+    dag: ProtocolDAG,
+    report: PlateDAGVerificationReport,
+) -> list[DAGViolation]:
+    """Diff a candidate DAG (and its verifier-simulated plate state) against ``expected``."""
+    out: list[DAGViolation] = []
+
+    has_volumetric = any(nd.op in VOLUMETRIC_DAG_OPS for nd in dag.nodes)
+    if not has_volumetric and any(nd.op in VOLUMETRIC_DAG_OPS for nd in expected.reference_dag.nodes):
+        out.append(
+            DAGViolation(
+                code="SPEC_EMPTY_PLAN",
+                message="Plan has no volumetric operation but the prompt asks for plate fills/dilutions",
+            )
+        )
+
+    # 1. Initial plate state is owned by the environment (the prompt never pre-loads wells)
+    for i in range(NUM_WELLS_96):
+        w = well_of_index(i)
+        cand_v = int(dag.initial_volumes_nl.get(w, 0))
+        cand_p = float(dag.initial_solute_pmol.get(w, 0.0))
+        ref_v = int(expected.reference_dag.initial_volumes_nl.get(w, 0))
+        ref_p = float(expected.reference_dag.initial_solute_pmol.get(w, 0.0))
+        if cand_v != ref_v or not math.isclose(cand_p, ref_p, rel_tol=1e-9, abs_tol=1e-9):
+            out.append(
+                DAGViolation(
+                    code="SPEC_INITIAL_STATE_MISMATCH",
+                    message=f"Well {w} starts with {cand_v} nL / {cand_p} pmol; prompt implies {ref_v} nL / {ref_p} pmol",
+                    resource=w,
+                )
+            )
+
+    # 2. Expected final plate state: per-well volume (exact nL) and concentration
+    for r in range(len(expected.final_well_volumes_nl)):
+        for c in range(len(expected.final_well_volumes_nl[r])):
+            w = f"{chr(ord('A') + r)}{c + 1}"
+            exp_v = expected.final_well_volumes_nl[r][c]
+            exp_c = expected.final_well_conc_mM[r][c]
+            got_v = report.final_well_volumes_nl[r][c] if report.final_well_volumes_nl else 0
+            got_c = report.final_well_conc_mM[r][c] if report.final_well_conc_mM else 0.0
+            if got_v != exp_v:
+                out.append(
+                    DAGViolation(
+                        code="SPEC_MISMATCH_WELL_VOLUME",
+                        message=f"Well {w} final volume {got_v} nL != prompt-derived {exp_v} nL",
+                        resource=w,
+                        details={"expected_nl": exp_v, "actual_nl": got_v},
+                    )
+                )
+            if not math.isclose(got_c, exp_c, rel_tol=1e-9, abs_tol=1e-12):
+                out.append(
+                    DAGViolation(
+                        code="SPEC_MISMATCH_WELL_CONC",
+                        message=f"Well {w} final conc {got_c:.8g} mM != prompt-derived {exp_c:.8g} mM",
+                        resource=w,
+                        details={"expected_mM": exp_c, "actual_mM": got_c},
+                    )
+                )
+
+    # 3. Series wells and order, from the physical transfers (not from declared specs)
+    cand_edges = _plate_transfer_edges(dag)
+    if expected.transfer_edges and not cand_edges:
+        out.append(
+            DAGViolation(
+                code="SPEC_MISSING_SERIES",
+                message=f"Prompt asks for a serial dilution ({len(expected.transfer_edges)} transfers); plan has none",
+            )
+        )
+    else:
+        exp_left = list(expected.transfer_edges)
+        extra: list[tuple[str, str]] = []
+        for e in cand_edges:
+            if e in exp_left:
+                exp_left.remove(e)
+            else:
+                extra.append(e)
+        if exp_left or extra:
+            out.append(
+                DAGViolation(
+                    code="SPEC_MISMATCH_WELLS",
+                    message=(
+                        f"Serial transfer steps differ from prompt: missing {[f'{a}->{b}' for a, b in exp_left]}, "
+                        f"unsourced {[f'{a}->{b}' for a, b in extra]}"
+                    ),
+                    details={"missing": exp_left, "unsourced": extra},
+                )
+            )
+
+    # 4. Fold factor on every transfer edge the prompt sources
+    exp_fold_by_edge: dict[tuple[str, str], float] = {}
+    for wells, fold, _c0 in expected.series:
+        for a, b in zip(wells, wells[1:]):
+            exp_fold_by_edge[(a, b)] = fold
+    for nd in dag.nodes:
+        if nd.op != "transfer" or not nd.src or not nd.dst:
+            continue
+        key = (
+            canonical_well(nd.src) if is_plate_well(nd.src) else nd.src,
+            canonical_well(nd.dst) if is_plate_well(nd.dst) else nd.dst,
+        )
+        if key in exp_fold_by_edge and (
+            nd.fold_factor is None or not math.isclose(nd.fold_factor, exp_fold_by_edge[key], rel_tol=1e-9)
+        ):
+            out.append(
+                DAGViolation(
+                    code="SPEC_MISMATCH_FOLD",
+                    message=f"Transfer {nd.node_id!r} declares fold {nd.fold_factor} != prompt fold {exp_fold_by_edge[key]}",
+                    node_ids=(nd.node_id,),
+                    resource=nd.dst,
+                )
+            )
+
+    # 5. Declared series specs must exist and agree with the prompt (they drive the geometric check)
+    cand_specs = {
+        tuple(canonical_well(str(w)) for w in s.get("wells", [])): s for s in dag.dilution_series_specs
+    }
+    for wells, fold, c0 in expected.series:
+        spec = cand_specs.pop(wells, None)
+        if spec is None:
+            out.append(
+                DAGViolation(
+                    code="SPEC_MISSING_SERIES_SPEC",
+                    message=f"No dilution_series_specs entry for prompt series {list(wells)} (fold {fold}, {c0} mM)",
+                    resource=wells[0],
+                )
+            )
+            continue
+        if not math.isclose(float(spec.get("fold_factor", 0.0)), fold, rel_tol=1e-9):
+            out.append(
+                DAGViolation(
+                    code="SPEC_MISMATCH_FOLD",
+                    message=f"Series {list(wells)} spec fold {spec.get('fold_factor')} != prompt fold {fold}",
+                    resource=wells[0],
+                )
+            )
+        if not math.isclose(float(spec.get("starting_conc_mM") or 0.0), c0, rel_tol=1e-9, abs_tol=1e-12):
+            out.append(
+                DAGViolation(
+                    code="SPEC_MISMATCH_STOCK_CONC",
+                    message=f"Series {list(wells)} spec start conc {spec.get('starting_conc_mM')} mM != prompt {c0} mM",
+                    resource=wells[0],
+                )
+            )
+    for wells in cand_specs:
+        out.append(
+            DAGViolation(
+                code="SPEC_UNSOURCED_SERIES_SPEC",
+                message=f"dilution_series_specs entry {list(wells)} has no source in the prompt",
+                resource=wells[0] if wells else None,
+            )
+        )
+
+    # 6. Quantity fidelity: prompt quantities must appear; plan quantities must have a prompt source
+    cand_q = extract_dag_quantities(dag)
+    for kind, val in sorted(expected.prompt_quantities - cand_q):
+        out.append(
+            DAGViolation(
+                code="SPEC_MISSING_QUANTITY",
+                message=f"Prompt quantity {kind}={val} does not appear in the plan",
+                details={"kind": kind, "value": val},
+            )
+        )
+    for kind, val in sorted(cand_q - expected.sourced_quantities):
+        out.append(
+            DAGViolation(
+                code="SPEC_UNSOURCED_QUANTITY",
+                message=f"Plan quantity {kind}={val} has no source in the prompt",
+                details={"kind": kind, "value": val},
+            )
+        )
+    return out
+
+
+def apply_prompt_fidelity(
+    expected: PromptExpectedState,
+    dag: ProtocolDAG,
+    report: PlateDAGVerificationReport,
+) -> PlateDAGVerificationReport:
+    """Return ``report`` with fidelity violations merged in and ``ok`` requiring fidelity."""
+    fid = check_prompt_fidelity(expected, dag, report)
+    return dataclasses.replace(
+        report,
+        ok=report.ok and not fid,
+        violations=(*report.violations, *fid),
+        intent_fidelity_ok=not fid,
+    )
 
 
 def synthesize_cegar_dag_repair(
@@ -3731,11 +4149,24 @@ class LLMPlateDilutionCompiler:
         verifier: FormalPlateDAGVerifier | None = None,
         dag_compiler: PlateDilutionDAGCompiler | None = None,
         enable_symbolic_cegar_fallback: bool = True,
+        intent_parser: ShorthandPlateDilutionBackend | None = None,
     ) -> None:
         self.backend: LLMBackend = backend if backend is not None else ShorthandPlateDilutionBackend()
         self.verifier = verifier if verifier is not None else FormalPlateDAGVerifier()
         self.dag_compiler = dag_compiler if dag_compiler is not None else PlateDilutionDAGCompiler()
         self.enable_symbolic_cegar_fallback = enable_symbolic_cegar_fallback
+        # Environment-owned parser for expected results; independent of ``backend``
+        self.intent_parser = intent_parser if intent_parser is not None else ShorthandPlateDilutionBackend()
+
+    def _verify_against_prompt(
+        self,
+        dag: ProtocolDAG,
+        expected: PromptExpectedState | None,
+    ) -> PlateDAGVerificationReport:
+        report = self.verifier.verify(dag)
+        if expected is None:
+            return report
+        return apply_prompt_fidelity(expected, dag, report)
 
     def compile_shorthand(
         self,
@@ -3750,6 +4181,20 @@ class LLMPlateDilutionCompiler:
         repair_history: list[str] = []
         last_report: PlateDAGVerificationReport | None = None
 
+        # Expected results come from the environment's own parse of the prompt, never from the plan
+        expected: PromptExpectedState | None = None
+        unverified_reason: str | None = None
+        try:
+            expected = PromptExpectedState.from_prompt(
+                text,
+                parser=self.intent_parser,
+                dag_compiler=self.dag_compiler,
+                verifier=self.verifier,
+            )
+        except AmbiguousDilutionSpecError as exc:
+            unverified_reason = str(exc)
+        intent_status = INTENT_VERIFIED if expected is not None else INTENT_UNVERIFIED
+
         for attempt in range(max_repairs + 1):
             raw_payload = self.backend.generate_plan_json(text, repair_feedback=feedback)
             if "ambiguous_error" in raw_payload and raw_payload["ambiguous_error"]:
@@ -3761,13 +4206,16 @@ class LLMPlateDilutionCompiler:
                 plan = PlateDilutionPlan.from_dict(raw_payload)
                 dag = self.dag_compiler.compile(plan)
 
-            report = self.verifier.verify(dag)
+            report = self._verify_against_prompt(dag, expected)
             if report.ok:
                 return CompilationResult(
                     dag=dag,
                     report=report,
                     attempts=attempt + 1,
                     repair_history=tuple(repair_history),
+                    intent_status=intent_status,
+                    intent_unverified_reason=unverified_reason,
+                    expected_state=expected,
                 )
 
             last_report = report
@@ -3780,13 +4228,16 @@ class LLMPlateDilutionCompiler:
 
             if attempt == max_repairs and self.enable_symbolic_cegar_fallback and max_repairs > 0:
                 repaired_dag = synthesize_cegar_dag_repair(dag, report)
-                repaired_report = self.verifier.verify(repaired_dag)
+                repaired_report = self._verify_against_prompt(repaired_dag, expected)
                 if repaired_report.ok:
                     return CompilationResult(
                         dag=repaired_dag,
                         report=repaired_report,
                         attempts=attempt + 1,
                         repair_history=tuple(repair_history),
+                        intent_status=intent_status,
+                        intent_unverified_reason=unverified_reason,
+                        expected_state=expected,
                     )
                 last_report = repaired_report
 
@@ -3885,6 +4336,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         out_payload = {
             "dag": dag.to_dict(),
             "verification": report.to_dict(),
+            "intent_status": result.intent_status,
+            "certified": result.certified,
             "wavefronts": {
                 "num_wavefronts": wf.num_wavefronts,
                 "max_width": wf.max_width,
@@ -3903,6 +4356,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"  Nodes: {len(dag.nodes)} | Edges: {len(dag.edges)} | Wavefronts: {wf.num_wavefronts} (max width {wf.max_width})",
             f"  Critical path: {dag.critical_path_s:.1f} s vs serial {dag.total_serial_s:.1f} s ({dag.parallelism_speedup:.2f}x parallel speedup)",
             f"  Formal verifier: ok={report.ok} (rank={report.topological_rank_ok}, conservation={report.conservation_ok}, bounds={report.volume_bounds_ok}, confluence={report.confluence_ok}, schedules={report.schedules_checked})",
+            f"  Prompt fidelity: {result.intent_status} (certified={result.certified})",
             f"  Row A1..A6 final conc (mM): {row_a_conc}",
             f"  Segment-tree BFD wavefront CSR: {packed_csr.num_bins} bin(s), {packed_csr.total_tokens} tokens",
         ]
