@@ -3916,7 +3916,7 @@ def check_prompt_fidelity(
     # 4. Fold factor on every transfer edge the prompt sources
     exp_fold_by_edge: dict[tuple[str, str], float] = {}
     for wells, fold, _c0 in expected.series:
-        for a, b in zip(wells, wells[1:]):
+        for a, b in zip(wells, wells[1:], strict=False):
             exp_fold_by_edge[(a, b)] = fold
     for nd in dag.nodes:
         if nd.op != "transfer" or not nd.src or not nd.dst:
