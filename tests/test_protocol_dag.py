@@ -626,3 +626,24 @@ def test_verifier_catches_invalid_rank_certificate_shared_trough_race_and_mix_ai
         for v in rep_trough.violations
     )
 
+
+def test_expanded_vague_patterns_aligned_with_lexicon_v1() -> None:
+    from labfill.protocol_dag import _VAGUE_PATTERNS
+
+    def _matches_any(text: str) -> bool:
+        return any(p.search(text) is not None for p in _VAGUE_PATTERNS)
+
+    for phrase in (
+        "Add a scoop of salt",
+        "Add a spatula tip of catalyst",
+        "Add a dash of HCl",
+        "Add a dab of glycerol",
+        "Add a few drops of dye",
+        "Add a minimal amount of DMSO",
+        "Add enough to cover the beads",
+        "Top up q.s. to 10 mL",
+        "Add buffer as required",
+        "Add unmeasured PBS",
+    ):
+        assert _matches_any(phrase), f"Missed vague phrase: {phrase}"
+
