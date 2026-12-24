@@ -222,8 +222,9 @@ class LabStateBatch:
     def device(self) -> torch.device:
         return self.volume.device
 
-    def clone(self) -> "LabStateBatch":
-        return LabStateBatch(
+    def clone(self, *, validate: bool = True) -> "LabStateBatch":
+        """Deep-copy the tensors; ``validate=False`` skips ``__post_init__`` (and its host-device syncs)."""
+        kw = dict(
             volume=self.volume.clone(),
             capacity=self.capacity.clone(),
             sealed=self.sealed.clone(),
@@ -233,6 +234,11 @@ class LabStateBatch:
             tip_mask=self.tip_mask.clone() if self.tip_mask is not None else None,
             diluent_mask=self.diluent_mask,
         )
+        if validate:
+            return LabStateBatch(**kw)
+        out = object.__new__(LabStateBatch)
+        out.__dict__.update(kw)
+        return out
 
     def to(self, device: str | torch.device) -> "LabStateBatch":
         dev = torch.device(device)

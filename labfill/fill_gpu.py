@@ -1880,6 +1880,8 @@ def packed_sequence_ce_loss(
     logits_f32 = logits.float()
     if labels.numel() == 0:
         return logits_f32.sum() * 0.0
+    if loss_reduction == "length_power" and float(length_alpha) == 0.0:
+        loss_reduction = "sequence_mean"
 
     tok_loss = F.cross_entropy(
         logits_f32.reshape(-1, logits_f32.shape[-1]),

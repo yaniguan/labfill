@@ -287,11 +287,20 @@ class CSRProtocolBatch:
         return csr_cpu if dev.type == "cpu" else csr_cpu.to(dev)
 
 
+_PIPETTE_BOUNDS_CACHE: dict[torch.device, tuple[Tensor, Tensor]] = {}
+
+
 def _pipette_bounds_tensors(device: torch.device) -> tuple[Tensor, Tensor]:
-    # Index 0..5: 0 and 5 are invalid (min > max so range check fails cleanly)
-    mins = torch.tensor([1, 2, 20, 200, 1000, 1], dtype=torch.int64, device=device)
-    maxs = torch.tensor([0, 20, 200, 2000, 10000, 0], dtype=torch.int64, device=device)
-    return mins, maxs
+    # Cached per device: building them is a host-to-device copy, which is illegal inside CUDA graph
+    # capture, so the first (warmup) call creates them and every later call reuses the same buffers.
+    dev = torch.device(device)
+    cached = _PIPETTE_BOUNDS_CACHE.get(dev)
+    if cached is None:
+        # Index 0..5: 0 and 5 are invalid (min > max so range check fails cleanly)
+        mins = torch.tensor([1, 2, 20, 200, 1000, 1], dtype=torch.int64, device=dev)
+        maxs = torch.tensor([0, 20, 200, 2000, 10000, 0], dtype=torch.int64, device=dev)
+        cached = _PIPETTE_BOUNDS_CACHE[dev] = (mins, maxs)
+    return cached
 
 
 def _validate_batch_alignment(
@@ -1025,13 +1034,22 @@ def check_protocols_csr(
 def check_protocols_batched_dense_torch(
     init_state: LabStateBatch,
     protocols: ProtocolBatch,
+    *,
+    sync_free: bool = False,
 ) -> CheckResult:
-    """Sync-free, CUDA-Graph-safe ``(T, B)`` PyTorch tensor checker over padded batches."""
+    """CUDA-Graph-safe ``(T, B)`` PyTorch tensor checker over padded batches.
+
+    By default the call issues a few host-device syncs: the state clone re-validates volume limits and
+    a ``capacity.max()`` probe picks the int64 fast path. With ``sync_free=True`` (implied while a CUDA
+    graph is capturing) both are skipped and the exact 120-bit path runs, so the call never syncs.
+    """
     _validate_batch_alignment(init_state, protocols)
-    st = init_state.clone()
+    dev = init_state.device
+    is_capturing = dev.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    skip_syncs = sync_free or is_capturing
+    st = init_state.clone(validate=not skip_syncs)
     b, c = st.volume.shape
     t_steps = protocols.max_steps
-    dev = st.device
 
     if b == 0:
         return CheckResult(
@@ -1074,10 +1092,9 @@ def check_protocols_batched_dense_torch(
     )
     tip_min_vol = one_b.clone()
 
-    is_capturing = dev.type == "cuda" and torch.cuda.is_current_stream_capturing()
     use_i64_fast = (
         not torch.compiler.is_compiling()
-        and not is_capturing
+        and not skip_syncs
         and c > 0
         and bool(int(st.capacity.max().item()) <= _FAST_I64_MAX_CAP_TENTHS_UL)
     )

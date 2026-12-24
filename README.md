@@ -89,6 +89,10 @@ labfill/
     python benchmarks/run_all.py --fresh --threads 1 --tag main_v2
     python benchmarks/run_all.py --device cuda --fresh           # reproduce single-A100/H100 GPU suite
     python benchmarks/run_protocol_packing_vs_padding.py --device cuda --fresh  # 6-arm x 7-suite GPU training study
+    python benchmarks/run_protocol_packing_vs_padding.py --device cuda \
+        --arms protocol_pack_tok_norm,protocol_pack_alpha_0p25,protocol_pack_alpha_0p5,protocol_pack_alpha_0p75,protocol_pack_const_norm \
+        --out-json benchmarks/results/length_power_sweep_gpu.json --out-md benchmarks/results/length_power_sweep_gpu.md \
+        --part-dir benchmarks/results/parts_length_power_sweep_gpu  # length-power loss sweep (GPU run pending)
 
 ## Measured Results (CPU & Single-A100 GPU)
 

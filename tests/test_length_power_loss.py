@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import importlib.util
+import json
+from pathlib import Path
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -19,6 +23,7 @@ from labfill.protocol_packing_study import (
     STEP_SEP_ID,
     STUDY_ARMS,
     STUDY_VOCAB_SIZE,
+    SplitEvalMetrics,
     StudySequenceItem,
     arm_loss_config,
     build_arm_epoch_steps,
@@ -26,6 +31,7 @@ from labfill.protocol_packing_study import (
     compute_dual_head_loss,
     materialize_obfd_bin_group,
     run_corpus_packing_study,
+    val_selection_score,
 )
 
 
@@ -137,3 +143,145 @@ def test_sweep_arms_pack_like_tok_norm_and_train_on_cpu():
     assert set(rows) == {"protocol_pack_tok_norm", *LOSS_SWEEP_ARMS}
     for r in rows.values():
         assert r["iso_epoch_test_ppl"]["mean"] > 1.0
+
+
+# --- #50: alpha=0 anchors to seq_norm, and the study CLI can select the sweep arms ---------------------
+
+_TINY = dict(pack_seq_len=128, d_model=32, n_heads=2, n_layers=1, d_ff=64, target_rows_per_step=2,
+             max_padded_microbatch=4)
+
+
+def _metrics(terms, *, f1=0.5):
+    tok = sum(n * c for n, c in terms) / sum(c for _, c in terms)
+    seq = sum(n for n, _ in terms) / len(terms)
+    return SplitEvalMetrics(
+        lm_nll=tok, lm_seq_nll=seq, lm_ppl=0.0, lm_seq_ppl=0.0, next_token_acc=0.0, step_macro_f1=f1,
+        binary_corrupt_f1=0.0, short_protocol_nll=None, long_protocol_nll=None, seq_nll_terms=tuple(terms),
+    )
+
+
+def test_length_power_val_nll_interpolates_between_seq_and_token_nll():
+    v = _metrics([(1.0, 10), (3.0, 90)])
+    assert v.length_power_nll(0.0) == v.lm_seq_nll == pytest.approx(2.0)
+    assert v.length_power_nll(1.0) == v.lm_nll == pytest.approx(2.8)
+    mid = v.length_power_nll(0.5)
+    assert mid == pytest.approx((10 ** 0.5 * 1.0 + 90 ** 0.5 * 3.0) / (10 ** 0.5 + 90 ** 0.5))
+    assert v.lm_seq_nll < mid < v.lm_nll
+
+
+def test_alpha_0_selects_checkpoints_like_seq_norm():
+    cfg = dict(pack_seq_len=128, target_rows_per_step=2)
+    seq_red, seq_a, _ = arm_loss_config("protocol_pack_seq_norm", **cfg)
+    a0_red, a0_a, _ = arm_loss_config("protocol_pack_alpha_0", **cfg)
+    tok_red, tok_a, _ = arm_loss_config("protocol_pack_tok_norm", **cfg)
+    a1_red, a1_a, _ = arm_loss_config("protocol_pack_alpha_1", **cfg)
+    # Two candidate checkpoints whose ranking flips between protocol-mean and token-mean NLL
+    early, late = _metrics([(1.0, 10), (3.0, 90)]), _metrics([(2.5, 10), (2.0, 90)])
+    for v in (early, late):
+        assert val_selection_score(v, a0_red, a0_a) == val_selection_score(v, seq_red, seq_a)
+        assert val_selection_score(v, a1_red, a1_a) == val_selection_score(v, tok_red, tok_a)
+    assert val_selection_score(early, seq_red, seq_a) < val_selection_score(late, seq_red, seq_a)
+    assert val_selection_score(early, tok_red, tok_a) > val_selection_score(late, tok_red, tok_a)
+
+
+def test_alpha_0_loss_is_bit_identical_to_sequence_mean():
+    torch.manual_seed(3)
+    short_it, long_it = _items()
+    batch = materialize_obfd_bin_group([[short_it, long_it]], pack_seq_len=128, use_varlen=True)
+    lm = torch.randn(*batch.input_ids.shape, STUDY_VOCAB_SIZE)
+    err = torch.randn(*batch.input_ids.shape, 8)
+    seq, _, _ = compute_dual_head_loss(lm, err, batch, loss_reduction="sequence_mean")
+    a0, _, _ = compute_dual_head_loss(lm, err, batch, loss_reduction="length_power", length_alpha=0.0)
+    assert torch.equal(seq, a0)
+    kw = dict(seq_id=batch.seq_id, cu_seqlens=batch.cu_seqlens)
+    assert torch.equal(
+        packed_sequence_ce_loss(lm, batch.lm_labels, "sequence_mean", **kw),
+        packed_sequence_ce_loss(lm, batch.lm_labels, "length_power", length_alpha=0.0, **kw),
+    )
+
+
+def test_seq_norm_and_alpha_0_give_identical_selected_epoch_metrics():
+    suite = build_synthetic_error_twins_suite(num_templates=24, min_steps=2, max_steps=12, pack_seq_len=128)
+    rep = run_corpus_packing_study(
+        suite, seeds=(0,), arms=("protocol_pack_seq_norm", "protocol_pack_alpha_0"), epochs=3,
+        device="cpu", verbose=False, **_TINY,
+    )
+    rows = {r["arm"]: r["per_seed"][0] for r in rep["arms"]}
+    keys = [k for k in rows["protocol_pack_seq_norm"] if k.startswith("iso_epoch_")]
+    assert keys
+    for k in keys:
+        assert rows["protocol_pack_alpha_0"][k] == rows["protocol_pack_seq_norm"][k], k
+
+
+def _load_runner():
+    path = Path(__file__).resolve().parents[1] / "benchmarks" / "run_protocol_packing_vs_padding.py"
+    spec = importlib.util.spec_from_file_location("run_protocol_packing_vs_padding", path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_runner_parse_arms_validates_and_adds_iso_time_reference():
+    runner = _load_runner()
+    assert runner.parse_arms(None) == STUDY_ARMS
+    assert runner.parse_arms("protocol_pack_tok_norm, protocol_pack_alpha_0p5,protocol_pack_tok_norm") == (
+        "protocol_pack_tok_norm", "protocol_pack_alpha_0p5", "protocol_pack_seq_norm",
+    )
+    assert set(runner.parse_arms(",".join(ALL_STUDY_ARMS))) == set(ALL_STUDY_ARMS)
+    with pytest.raises(ValueError, match="Unknown arm"):
+        runner.parse_arms("protocol_pack_alpha_0p3")
+
+
+def test_runner_cached_part_reused_only_for_matching_arms(tmp_path):
+    runner = _load_runner()
+    part = tmp_path / "wlp.json"
+    assert runner.load_cached_part(part, STUDY_ARMS) is None
+    # Legacy parts carry no `study_arms`; their arm rows are used instead
+    part.write_text(json.dumps({"arms": [{"arm": a} for a in STUDY_ARMS]}), encoding="utf-8")
+    assert runner.load_cached_part(part, STUDY_ARMS) is not None
+    assert runner.load_cached_part(part, ("protocol_pack_tok_norm", "protocol_pack_seq_norm")) is None
+    sweep = ("protocol_pack_alpha_0p5", "protocol_pack_seq_norm")
+    part.write_text(json.dumps({"study_arms": list(sweep), "arms": []}), encoding="utf-8")
+    assert runner.load_cached_part(part, tuple(reversed(sweep))) is not None
+    assert runner.load_cached_part(part, STUDY_ARMS) is None
+
+
+def _run_runner_main(runner, monkeypatch, tmp_path, *extra):
+    suite = build_synthetic_error_twins_suite(num_templates=24, min_steps=2, max_steps=12, pack_seq_len=128)
+    monkeypatch.setattr(runner, "load_all_study_suites", lambda *a, **k: {"synthetic_error_twins": suite})
+    monkeypatch.setattr(
+        "sys.argv",
+        ["run", "--device", "cpu", "--threads", "1", "--corpora", "synthetic_error_twins", "--seeds", "0",
+         "--pack-seq-len", "128", "--n-layers", "1", "--d-model", "32", "--n-heads", "2", "--d-ff", "64",
+         "--out-json", str(tmp_path / "out.json"), "--out-md", str(tmp_path / "out.md"),
+         "--part-dir", str(tmp_path / "parts"), *extra],
+    )
+    runner.main()
+    return json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
+
+
+def test_runner_smoke_with_arms_reports_only_requested_arms(monkeypatch, tmp_path):
+    runner = _load_runner()
+    want = ["protocol_pack_alpha_0p5", "protocol_pack_seq_norm"]
+    out = _run_runner_main(runner, monkeypatch, tmp_path, "--smoke", "--arms", "protocol_pack_alpha_0p5")
+    assert out["study_config"]["arms"] == want
+    assert [r["arm"] for r in out["cross_corpus_macro_summary"]] == want
+    assert [r["arm"] for r in out["corpora"][0]["arms"]] == want
+    md = (tmp_path / "out.md").read_text(encoding="utf-8")
+    assert "protocol_pack_alpha_0p5" in md and "naive_global_pad" not in md
+
+
+def test_runner_recomputes_stale_part_with_other_arms(monkeypatch, tmp_path):
+    runner = _load_runner()
+    parts = tmp_path / "parts"
+    parts.mkdir()
+    stale = {"corpus": "synthetic_error_twins", "arms": [{"arm": a} for a in STUDY_ARMS]}
+    (parts / "synthetic_error_twins.json").write_text(json.dumps(stale), encoding="utf-8")
+    out = _run_runner_main(runner, monkeypatch, tmp_path, "--epochs", "1", "--arms", "protocol_pack_alpha_0p25")
+    assert [r["arm"] for r in out["corpora"][0]["arms"]] == ["protocol_pack_alpha_0p25", "protocol_pack_seq_norm"]
+    saved = json.loads((parts / "synthetic_error_twins.json").read_text(encoding="utf-8"))
+    assert saved["study_arms"] == ["protocol_pack_alpha_0p25", "protocol_pack_seq_norm"]
+    # A second run with the same arms reuses the part it just wrote
+    again = _run_runner_main(runner, monkeypatch, tmp_path, "--epochs", "1", "--arms", "protocol_pack_alpha_0p25")
+    assert again["corpora"][0] == saved
