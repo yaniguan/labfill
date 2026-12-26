@@ -13,9 +13,12 @@ Modes:
 - ``"eager"``: the dense checker called directly; always available and used as the fallback.
 - ``"auto"``: ``"graph"`` on CUDA, ``"eager"`` otherwise.
 
-During capture ``torch.cuda.is_current_stream_capturing()`` is true, so the dense checker skips its
-int64 fast path and runs the exact 120-bit arithmetic; graph replay therefore matches the eager
-exact path and the Python reference bit for bit.
+Warmup and capture call the dense checker with ``sync_free=True`` (also implied while
+``torch.cuda.is_current_stream_capturing()`` is true): it skips the state re-validation and the int64
+fast-path probe, the only host-device syncs in a call, and runs the exact 120-bit arithmetic; graph
+replay therefore matches the eager exact path and the Python reference bit for bit.
+``tests/test_checker_graph.py`` asserts on CPU that a ``sync_free`` call records no ``aten::item`` /
+``aten::_local_scalar_dense`` events.
 """
 
 from __future__ import annotations
@@ -111,12 +114,15 @@ class CheckerGraphRunner:
             side = torch.cuda.Stream(device=dev)
             side.wait_stream(torch.cuda.current_stream(dev))
             with torch.cuda.stream(side):
+                # Warm up the same sync-free path that is captured (also creates cached device constants)
                 for _ in range(max(1, warmup_iters)):
-                    check_protocols_batched_dense_torch(self.static_state, self.static_protocols)
+                    check_protocols_batched_dense_torch(self.static_state, self.static_protocols, sync_free=True)
             torch.cuda.current_stream(dev).wait_stream(side)
             self._graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(self._graph):
-                self._static_out = check_protocols_batched_dense_torch(self.static_state, self.static_protocols)
+                self._static_out = check_protocols_batched_dense_torch(
+                    self.static_state, self.static_protocols, sync_free=True
+                )
 
     def matches(self, state: LabStateBatch, protocols: ProtocolBatch) -> bool:
         return (*_state_key(state), int(protocols.op.shape[1])) == self.key and state.volume.device == self.device

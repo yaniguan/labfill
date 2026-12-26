@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from labfill.checker import (
+    _pipette_bounds_tensors,
     check_protocols_batched_dense_torch,
     check_protocols_python_lists,
     export_python_inputs,
@@ -87,3 +88,62 @@ def test_cuda_graph_replay_exact_parity():
         st2, pr2 = make_random_protocols(64, max_steps=24, error_prob=0.5, seed=seed, device=dev)
         _assert_same(r.run(st2, pr2), check_protocols_batched_dense_torch(st2, pr2))
     assert r.replays == 3
+
+
+_SYNC_EVENTS = ("aten::item", "aten::_local_scalar_dense")
+
+
+def _count_host_syncs(fn) -> int:
+    from torch.profiler import ProfilerActivity, profile
+
+    with profile(activities=[ProfilerActivity.CPU]) as prof:
+        fn()
+    return int(sum(e.count for e in prof.key_averages() if e.key in _SYNC_EVENTS))
+
+
+@pytest.mark.parametrize("b", [1, 64])
+def test_sync_free_dense_call_has_no_host_syncs(b):
+    """The path CUDA graph capture runs must not sync; checked on CPU so CI catches regressions (#51)."""
+    st, pr = make_random_protocols(b, max_steps=24, error_prob=0.5, seed=20 + b)
+    check_protocols_batched_dense_torch(st, pr, sync_free=True)
+    assert _count_host_syncs(lambda: check_protocols_batched_dense_torch(st, pr)) > 0
+    assert _count_host_syncs(lambda: check_protocols_batched_dense_torch(st, pr, sync_free=True)) == 0
+    got = check_protocols_batched_dense_torch(st, pr, sync_free=True)
+    _assert_same(got, check_protocols_batched_dense_torch(st, pr))
+    oks, errs, steps, _ = _python_ref(st, pr)
+    assert got.ok.tolist() == list(oks)
+    assert got.err_code.tolist() == list(errs)
+    assert got.first_err_step.tolist() == list(steps)
+
+
+def test_sync_free_does_not_mutate_input_state():
+    st, pr = make_random_protocols(32, max_steps=24, error_prob=0.0, seed=31)
+    before = st.clone()
+    check_protocols_batched_dense_torch(st, pr, sync_free=True)
+    for name in ("volume", "capacity", "sealed", "frozen", "reagent_mask", "has_tip", "tip_mask"):
+        assert torch.equal(getattr(st, name), getattr(before, name))
+    unchecked = st.clone(validate=False)
+    assert type(unchecked) is type(st) and unchecked.volume.data_ptr() != st.volume.data_ptr()
+    assert torch.equal(unchecked.volume, st.volume) and unchecked.diluent_mask == st.diluent_mask
+
+
+def test_pipette_bounds_are_cached_per_device():
+    # A fresh host-to-device copy inside CUDA graph capture is illegal; warmup must populate the cache
+    a = _pipette_bounds_tensors(torch.device("cpu"))
+    b = _pipette_bounds_tensors(torch.device("cpu"))
+    assert a[0] is b[0] and a[1] is b[1]
+    assert a[0].tolist() == [1, 2, 20, 200, 1000, 1]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="sync debug mode needs a GPU")
+def test_cuda_sync_free_call_raises_no_sync_errors():
+    dev = torch.device("cuda")
+    st, pr = make_random_protocols(64, max_steps=24, error_prob=0.5, seed=12, device=dev)
+    check_protocols_batched_dense_torch(st, pr, sync_free=True)
+    torch.cuda.synchronize(dev)
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        res = check_protocols_batched_dense_torch(st, pr, sync_free=True)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    _assert_same(res, check_protocols_batched_dense_torch(st, pr))

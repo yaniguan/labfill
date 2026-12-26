@@ -1136,6 +1136,9 @@ def compute_dual_head_loss(
     fixed_denom: float | None = None,
 ) -> tuple[Tensor, int, int]:
     """Compute combined causal LM + step-corruption loss under `token_mean` or per-protocol `sequence_mean`."""
+    if loss_reduction == "length_power" and float(length_alpha) == 0.0:
+        # alpha=0 is sequence_mean by definition; share its code path so both arms train bit-identically
+        loss_reduction = "sequence_mean"
     lm_active_cnt = int((batch.lm_labels != IGNORE_LABEL).sum().item())
     err_active_cnt = int((batch.err_labels != IGNORE_LABEL).sum().item())
 
@@ -1246,6 +1249,37 @@ class SplitEvalMetrics:
     binary_corrupt_f1: float
     short_protocol_nll: float | None
     long_protocol_nll: float | None
+    # Per clean protocol `(mean_token_nll, active_token_count)`, used for length-power checkpoint selection
+    seq_nll_terms: tuple[tuple[float, int], ...] = field(default=(), repr=False)
+
+    def length_power_nll(self, alpha: float) -> float:
+        """Validation NLL weighted per protocol by `len ** alpha`, matching the `length_power` training loss.
+
+        `alpha=0` returns `lm_seq_nll` (protocol mean) and `alpha=1` returns `lm_nll` (token mean) exactly.
+        """
+        a = float(alpha)
+        if a == 0.0:
+            return self.lm_seq_nll
+        if a == 1.0 or not self.seq_nll_terms:
+            return self.lm_nll
+        num = sum(float(cnt) ** a * nll for nll, cnt in self.seq_nll_terms)
+        den = sum(float(cnt) ** a for _, cnt in self.seq_nll_terms)
+        return num / den if den > 0 else self.lm_nll
+
+
+def val_selection_score(v: SplitEvalMetrics, loss_reduction: str, length_alpha: float = 1.0) -> float:
+    """Checkpoint selection score: validation NLL under the arm's own length weighting + step error.
+
+    `sequence_mean` arms use the protocol-mean NLL, `length_power` arms the `len ** alpha` weighted NLL
+    (so `protocol_pack_alpha_0` selects exactly like `protocol_pack_seq_norm`), all others the token NLL.
+    """
+    if loss_reduction == "sequence_mean":
+        primary_nll = v.lm_seq_nll
+    elif loss_reduction == "length_power":
+        primary_nll = v.length_power_nll(length_alpha)
+    else:
+        primary_nll = v.lm_nll
+    return primary_nll + 0.35 * (1.0 - v.step_macro_f1)
 
 
 @torch.no_grad()
@@ -1266,6 +1300,7 @@ def evaluate_study_split(
     total_lm_toks = 0
     total_lm_correct = 0
     seq_nlls: list[float] = []
+    seq_nll_terms: list[tuple[float, int]] = []
     short_nlls: list[float] = []
     long_nlls: list[float] = []
 
@@ -1307,6 +1342,7 @@ def evaluate_study_split(
                     total_lm_toks += cnt
                     total_lm_correct += int((lm_pred_cpu[row_i, :n][act] == row_lbl[act]).sum().item())
                     seq_nlls.append(mean_nll)
+                    seq_nll_terms.append((mean_nll, cnt))
                     if it.is_short_protocol:
                         short_nlls.append(mean_nll)
                     else:
@@ -1362,6 +1398,7 @@ def evaluate_study_split(
         binary_corrupt_f1=bin_f1,
         short_protocol_nll=float(sum(short_nlls) / len(short_nlls)) if short_nlls else None,
         long_protocol_nll=float(sum(long_nlls) / len(long_nlls)) if long_nlls else None,
+        seq_nll_terms=tuple(seq_nll_terms),
     )
 
 
@@ -1526,9 +1563,7 @@ def train_single_arm_seed(
     best_state_time: dict[str, Tensor] | None = None
 
     def _val_selection_score(v: SplitEvalMetrics) -> float:
-        # Select checkpoint minimizing validation NLL (seq_nll for seq_norm, token nll otherwise) + step error
-        primary_nll = v.lm_seq_nll if arm == "protocol_pack_seq_norm" else v.lm_nll
-        return primary_nll + 0.35 * (1.0 - v.step_macro_f1)
+        return val_selection_score(v, loss_reduction, length_alpha)
 
     def _run_one_opt_step(mbs_cpu: list[StudyPreparedBatch], cur_step: int) -> tuple[float, int, int, int, float]:
         # Linear warmup (10%) followed by smooth cosine decay to 0.15 * lr floor
@@ -1806,7 +1841,11 @@ def run_corpus_packing_study(
     peak_tflops_override: float | None = None,
     verbose: bool = True,
 ) -> dict[str, Any]:
-    """Run all 6 packing/padding arms across `seeds` on one `CorpusSplitSuite`."""
+    """Run the packing/padding `arms` across `seeds` on one `CorpusSplitSuite`.
+
+    The iso-time budget comes from `protocol_pack_seq_norm` when it is in `arms` (else the last arm);
+    the study CLI always includes it so every arm set shares the published table's time budget.
+    """
     verify_zero_split_overlap(suite)
     dev = default_device(device)
     amp_dtype, needs_scaler, use_varlen_pack, prec_tag = select_amp_and_varlen_support(dev)

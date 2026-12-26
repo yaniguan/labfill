@@ -9,7 +9,9 @@ For each batch size B in {1, 64, 1024, 16384} at T=24 this reports milliseconds 
 
 It also profiles one dense-checker call at B=1 and B=1024 and records the number of aten operator
 calls (on CUDA each one is roughly one kernel launch) and host-device syncs (``aten::item`` /
-``aten::_local_scalar_dense``). Every timed variant is checked for exact ``err_code`` and
+``aten::_local_scalar_dense``), both for the default call and the ``sync_free=True`` call that graph
+capture uses (``<B>_sync_free``). On CUDA, ``<B>_graph_replay`` records the kernel and graph launches
+of one ``CheckerGraphRunner.run`` call. Every timed variant is checked for exact ``err_code`` and
 ``first_err_step`` parity against the Python reference before timing.
 
 Usage:
@@ -60,19 +62,34 @@ def _time_ms(fn: Callable[[], Any], dev: torch.device, repeats: int) -> float:
     return round(statistics.median(times), 3)
 
 
-def _profile_ops(st, pr) -> dict[str, int]:
+def _profile_ops(st, pr, *, sync_free: bool = False) -> dict[str, int]:
     from torch.profiler import ProfilerActivity, profile
 
     acts = [ProfilerActivity.CPU] + ([ProfilerActivity.CUDA] if st.volume.device.type == "cuda" else [])
+    check_protocols_batched_dense_torch(st, pr, sync_free=sync_free)
     with profile(activities=acts) as prof:
-        check_protocols_batched_dense_torch(st, pr)
+        check_protocols_batched_dense_torch(st, pr, sync_free=sync_free)
     ev = prof.key_averages()
     aten = sum(e.count for e in ev if e.key.startswith("aten::"))
     syncs = sum(e.count for e in ev if e.key in ("aten::item", "aten::_local_scalar_dense"))
     out = {"aten_op_calls": int(aten), "host_syncs": int(syncs)}
     if st.volume.device.type == "cuda":
-        out["cuda_kernel_launches"] = int(sum(e.count for e in ev if e.key == "cudaLaunchKernel"))
+        out["cuda_kernel_launches"] = int(sum(e.count for e in ev if e.key.startswith("cudaLaunchKernel")))
     return out
+
+
+def _profile_graph_replay(runner: CheckerGraphRunner, st, pr) -> dict[str, int]:
+    """Kernel launches and graph launches issued by one ``CheckerGraphRunner.run`` call."""
+    from torch.profiler import ProfilerActivity, profile
+
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+        runner.run(st, pr)
+        torch.cuda.synchronize(st.volume.device)
+    ev = prof.key_averages()
+    return {
+        "cuda_kernel_launches": int(sum(e.count for e in ev if e.key.startswith("cudaLaunchKernel"))),
+        "cuda_graph_launches": int(sum(e.count for e in ev if e.key == "cudaGraphLaunch")),
+    }
 
 
 def _parity(res, ref) -> bool:
@@ -120,6 +137,9 @@ def main(argv=None) -> int:
             row["dense_compiled_ms"] = _time_ms(lambda c=c, s=st, p=pr: c.run(s, p), dev, reps)
         if b in (1, 1024):
             profiles[str(b)] = _profile_ops(st, pr)
+            profiles[f"{b}_sync_free"] = _profile_ops(st, pr, sync_free=True)
+            if dev.type == "cuda":
+                profiles[f"{b}_graph_replay"] = _profile_graph_replay(g, st, pr)
         rows.append(row)
         print(json.dumps(row))
 
